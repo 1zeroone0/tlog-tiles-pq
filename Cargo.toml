@@ -1,6 +1,10 @@
 [workspace]
 members = [
     "crates/tlog-core",
+    "crates/tlog-crypto",
+    "crates/tlog-store",
+    "crates/tlog-dst",
+    "crates/verify-proof",
 ]
 resolver = "2"
 
@@ -20,3 +24,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [workspace.dependencies]
 vstd = "=0.0.0-2026-10-18-0147"
+sha2 = "0.10"
+ed25519-dalek = "=3.0.0"
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-44"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tlog-core = { path = "crates/tlog-core" }
+tlog-crypto = { path = "crates/tlog-crypto" }
+tlog-store = { path = "crates/tlog-store" }

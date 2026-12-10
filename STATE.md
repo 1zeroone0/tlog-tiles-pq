@@ -1,8 +1,11 @@
 # State Board (`tlog-tiles-pq`)
 
 - **Workspace:** `/Users/engineer/rr/tlog-tiles-pq` (`main`)
-- **M0 (Locked Envelope):** Committed (`5c034ed`); amended `verify_checkpoint_note` with `HashOracle` after Intersection C catch (`CONTRACT_SHA256` re-pinned).
-- **M1 (`tlog-core` 100% Verified + Blind Suite):** **DONE**
-  - All 3 locked contracts implemented & proven on `VerifiedTlogCore`: `merkle.rs`, `tile_bundle.rs`, `policy_witness.rs`.
-  - `./scripts/check.sh`: **PASS** — **258 verified, 0 errors** (6.37s Verus), **35/35 stock-Rust tests** (12 unit + 23 blind C2SP counterexamples passing first run), 0 banned constructs, exact 1-error sentinel at `lib.rs:98`.
-- **Next (M2):** `tlog-crypto` (`sha2`, `ed25519-dalek` 3.0.0, `fips204 = "=0.5.0"` + `torchwood` v0.11.0 golden vectors), `tlog-store` (roll-forward crash-consistent store + tile proof generator), `tlog-dst` (16-fault `SimDisk` + exhaustive boundary crashes + 4 foils), and `verify-proof` CLI. (Plus Fable 5.2 adversarial audit of `policy_witness.rs` once quota resets at 9:30pm.)
+- **M0 (`5c034ed`):** Locked SHA-256 contract envelope (`spec.rs` + `contract.rs`) & hardened oracle.
+- **M1 (`dc934a2`, `a4bc793`):** `tlog-core` 100% Verus-verified (**258 verified, 0 errors** in 6.37s) + 23/23 blind C2SP tests passing first run.
+- **M2 (Ready to commit):**
+  - `tlog-crypto`: pure Rust `fips204 = "=0.5.0"` + `ed25519-dalek` 3.0.0 + bidirectional Go `filippo.io/torchwood v0.11.0` interop (5/5 tests).
+  - `tlog-store`: roll-forward crash-consistent store + tile proof builder (fixed real `SIGKILL -> PowerLoss` dcache bug caught by `SimDisk` seed 4; 7/7 tests).
+  - `tlog-dst`: 16-fault `SimDisk`, 218 exhaustive boundary crashes, 256-seed fault suite, 4/4 planted foils killed, `1..=600` differential proofs (20/20 tests).
+  - `verify-proof`: standalone offline CLI + binary integration tests (3/3 tests).
+- **Next:** Final Fable 5.2 adversarial audit of `policy_witness.rs` + `tlog-store` + `tlog-dst` once Fable resets at 9:30pm, then tag `v0.1.0` and push to GitHub!

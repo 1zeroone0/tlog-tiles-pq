@@ -1,0 +1,1143 @@
+//! Roll-forward crash-consistent C2SP `tlog-tiles` store ([`LogStore`]).
+//!
+//! Directory layout under `<root>`:
+//! - `<root>/staging/` — private staging directory (never served; wiped on [`LogStore::open`]).
+//! - `<root>/public/checkpoint` — single atomic commit point.
+//! - `<root>/public/tile/<L>/<N>[.p/<W>]` — immutable C2SP hash tiles (`L in 0..=7`).
+//! - `<root>/public/tile/entries/<N>[.p/<W>]` — immutable C2SP entry bundles (the de facto WAL).
+
+use std::fmt;
+
+use tlog_core::contract::{
+    AppendError, BundleError, HashOracle, MerkleContract, NoteError, PolicyAndWitnessContract,
+    ProofError, SignatureOracle, TileAndBundleContract, TilePathError,
+};
+use tlog_core::spec::{
+    Frontier, Hash32, TilePath, VerifierKey, HASH_LEN, MAX_ORIGIN_OR_COSIGNER_NAME_BYTES,
+    MAX_TILE_LEVEL_U64, TILE_WIDTH,
+};
+use tlog_core::VerifiedTlogCore;
+
+use crate::fs::{join_path, parent_dir, trim_trailing_slashes, FsError, StoreFs};
+
+/// Errors produced by [`LogStore`], proof builders, and offline auditors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    Fs(FsError),
+    Proof(ProofError),
+    TilePath(TilePathError),
+    Bundle(BundleError),
+    Note(NoteError),
+    Append(AppendError),
+    /// Store encountered an I/O or fork failure and is permanently fail-stopped.
+    Poisoned,
+    /// Process PID changed since [`LogStore::open`] (post-`fork` write prevented).
+    ForkDetected {
+        expected_pid: u32,
+        actual_pid: u32,
+    },
+    /// `append_batch` was called with zero entries.
+    EmptyBatch,
+    /// Timestamp must be strictly greater than zero (`> 0`).
+    InvalidTimestamp,
+    /// Origin name is empty or exceeds C2SP maximum length.
+    InvalidOrigin,
+    /// Checkpoint signer returned an error.
+    SignerFailed(String),
+    /// Signer produced a valid note whose `tree_size` or `root_hash` disagreed with the batch.
+    CheckpointMismatch(String),
+    /// On-disk tiles, bundles, or checkpoint failed integrity verification.
+    Corruption(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(e) => write!(f, "filesystem error: {e}"),
+            Self::Proof(e) => write!(f, "proof error: {e:?}"),
+            Self::TilePath(e) => write!(f, "tile path error: {e:?}"),
+            Self::Bundle(e) => write!(f, "entry bundle error: {e:?}"),
+            Self::Note(e) => write!(f, "signed note error: {e:?}"),
+            Self::Append(e) => write!(f, "append error: {e:?}"),
+            Self::Poisoned => write!(f, "store is permanently poisoned after a prior error"),
+            Self::ForkDetected {
+                expected_pid,
+                actual_pid,
+            } => write!(
+                f,
+                "fork detected: store opened by pid {expected_pid}, write attempted by pid {actual_pid}"
+            ),
+            Self::EmptyBatch => write!(f, "cannot append an empty batch"),
+            Self::InvalidTimestamp => write!(f, "checkpoint timestamp must be > 0"),
+            Self::InvalidOrigin => write!(f, "invalid C2SP log origin"),
+            Self::SignerFailed(msg) => write!(f, "checkpoint signer failed: {msg}"),
+            Self::CheckpointMismatch(msg) => write!(f, "signed checkpoint mismatch: {msg}"),
+            Self::Corruption(msg) => write!(f, "on-disk log corruption: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<FsError> for StoreError {
+    fn from(e: FsError) -> Self {
+        Self::Fs(e)
+    }
+}
+
+impl From<ProofError> for StoreError {
+    fn from(e: ProofError) -> Self {
+        Self::Proof(e)
+    }
+}
+
+impl From<TilePathError> for StoreError {
+    fn from(e: TilePathError) -> Self {
+        Self::TilePath(e)
+    }
+}
+
+impl From<BundleError> for StoreError {
+    fn from(e: BundleError) -> Self {
+        Self::Bundle(e)
+    }
+}
+
+impl From<NoteError> for StoreError {
+    fn from(e: NoteError) -> Self {
+        Self::Note(e)
+    }
+}
+
+impl From<AppendError> for StoreError {
+    fn from(e: AppendError) -> Self {
+        Self::Append(e)
+    }
+}
+
+/// Explicit signing capability invoked strictly AFTER all entry bundles and hash tiles are synced.
+pub trait CheckpointSigner {
+    /// Produce a canonical C2SP signed-note checkpoint for `(origin, tree_size, root_hash, timestamp_unix_s)`.
+    fn sign_checkpoint(
+        &mut self,
+        origin: &[u8],
+        tree_size: u64,
+        root_hash: Hash32,
+        timestamp_unix_s: u64,
+    ) -> Result<Vec<u8>, StoreError>;
+
+    /// Policy verifier keys that every published checkpoint must satisfy via `verify_checkpoint_note`.
+    fn required_vkeys(&self) -> &[VerifierKey];
+}
+
+impl<S: CheckpointSigner + ?Sized> CheckpointSigner for &mut S {
+    fn sign_checkpoint(
+        &mut self,
+        origin: &[u8],
+        tree_size: u64,
+        root_hash: Hash32,
+        timestamp_unix_s: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        (**self).sign_checkpoint(origin, tree_size, root_hash, timestamp_unix_s)
+    }
+
+    fn required_vkeys(&self) -> &[VerifierKey] {
+        (**self).required_vkeys()
+    }
+}
+
+/// Receipt returned strictly after a batch is durably committed and published in `public/checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchReceipt {
+    /// Zero-based leaf index of the first entry in the committed batch.
+    pub start_index: u64,
+    /// New durable tree size (`start_index + batch.len()`).
+    pub end_size: u64,
+    /// New Merkle root hash committed in `public/checkpoint`.
+    pub root_hash: Hash32,
+    /// Exact signed checkpoint note bytes atomically published to `public/checkpoint`.
+    pub checkpoint_bytes: Vec<u8>,
+}
+
+/// Roll-forward crash-consistent C2SP `tlog-tiles` store with zero ambient I/O or clocks.
+pub struct LogStore<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> {
+    fs: F,
+    _dir_lock: F::DirLock,
+    hasher: H,
+    verifier: V,
+    signer: S,
+    root_dir: String,
+    public_dir: String,
+    staging_dir: String,
+    origin: Vec<u8>,
+    owner_pid: u32,
+    poisoned: bool,
+    frontier: Frontier,
+    root_hash: Hash32,
+    checkpoint_bytes: Option<Vec<u8>>,
+    staging_seq: u64,
+}
+
+impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStore<F, H, V, S> {
+    /// Open or initialize a `LogStore` at `root_dir`, performing O(log n) right-edge roll-forward
+    /// recovery if durable entry bundles exist ahead of `public/checkpoint`.
+    ///
+    /// Fail-stops immediately if:
+    /// - the exclusive directory lock cannot be acquired,
+    /// - `public/checkpoint` exists and fails signature/format verification (never re-signs over corruption),
+    /// - right-edge tiles fail to reconstruct `checkpoint.root_hash()`, or
+    /// - any durable right-edge entry bundle is corrupt or disagrees with the committed prefix.
+    pub fn open(
+        mut fs: F,
+        hasher: H,
+        verifier: V,
+        signer: S,
+        root_dir: impl Into<String>,
+        origin: Vec<u8>,
+        recovery_timestamp_unix_s: u64,
+    ) -> Result<Self, StoreError> {
+        if recovery_timestamp_unix_s == 0 {
+            return Err(StoreError::InvalidTimestamp);
+        }
+        if origin.is_empty() || origin.len() > MAX_ORIGIN_OR_COSIGNER_NAME_BYTES {
+            return Err(StoreError::InvalidOrigin);
+        }
+        let raw_root = root_dir.into();
+        let root_dir = trim_trailing_slashes(&raw_root).to_string();
+        if root_dir.is_empty() {
+            return Err(StoreError::Fs(FsError::InvalidPath(
+                "empty root directory".to_string(),
+            )));
+        }
+
+        // 1. Acquire exclusive directory-fd lock & capture owning PID.
+        let dir_lock = fs.lock_dir_exclusive(&root_dir)?;
+        let owner_pid = fs.current_pid();
+
+        // 2. Ensure separated staging/ and public/ directories exist and are synced.
+        ensure_dir_synced(&mut fs, &root_dir, "staging")?;
+        ensure_dir_synced(&mut fs, &root_dir, "public")?;
+
+        let staging_dir = join_path(&root_dir, "staging");
+        let public_dir = join_path(&root_dir, "public");
+
+        // 3. Clean any leftover temp files from staging/ (never served publicly).
+        let leftover = fs.list_dir(&staging_dir)?;
+        if !leftover.is_empty() {
+            for name in leftover {
+                let stale_path = join_path(&staging_dir, &name);
+                fs.remove_file(&stale_path)?;
+            }
+            fs.sync_dir(&staging_dir)?;
+        }
+
+        // 4. Verify existing public/checkpoint (fail-stop on any corruption — NEVER re-sign over it).
+        let checkpoint_path = join_path(&public_dir, "checkpoint");
+        let (base_size, base_root, checkpoint_bytes) = if fs.exists(&checkpoint_path)? {
+            let raw_cp = fs.read_file(&checkpoint_path)?;
+            let verified = VerifiedTlogCore::verify_checkpoint_note(
+                &hasher,
+                &verifier,
+                &raw_cp,
+                &origin,
+                signer.required_vkeys(),
+            )?;
+            (verified.tree_size(), verified.root_hash(), Some(raw_cp))
+        } else {
+            (0, hasher.sha256(&[]), None)
+        };
+
+        // 5. Reconstruct compact O(log n) right-edge frontier at base_size & verify against base_root.
+        let base_frontier = reconstruct_frontier_from_tiles(&fs, &hasher, &public_dir, base_size)?;
+        let reconstructed_root = frontier_fold(&hasher, &base_frontier);
+        if reconstructed_root != base_root {
+            return Err(StoreError::Corruption(format!(
+                "reconstructed right-edge frontier root does not match checkpoint root at tree_size={base_size}"
+            )));
+        }
+
+        // 6. O(log n) right-edge roll-forward scan of durable entry bundles at and past base_size.
+        let recovered_size = scan_right_edge_entries(&fs, &public_dir, base_size)?;
+        if recovered_size < base_size {
+            return Err(StoreError::Corruption(format!(
+                "durable entry bundles only cover {recovered_size} entries, behind checkpoint tree_size={base_size}"
+            )));
+        }
+        if base_size > 0 && base_size.is_multiple_of(TILE_WIDTH as u64) {
+            let last_full_rel = encode_tile_path_str(TilePath::EntryBundle {
+                index: (base_size / (TILE_WIDTH as u64)) - 1,
+                partial_width: None,
+            })?;
+            let last_full_path = join_path(&public_dir, &last_full_rel);
+            if !fs.exists(&last_full_path)? {
+                return Err(StoreError::Corruption(format!(
+                    "missing committed right-edge entry bundle '{last_full_path}'"
+                )));
+            }
+        }
+
+        let mut store = Self {
+            fs,
+            _dir_lock: dir_lock,
+            hasher,
+            verifier,
+            signer,
+            root_dir,
+            public_dir,
+            staging_dir,
+            origin,
+            owner_pid,
+            poisoned: false,
+            frontier: base_frontier,
+            root_hash: base_root,
+            checkpoint_bytes,
+            staging_seq: 0,
+        };
+
+        if recovered_size > base_size {
+            store.roll_forward_from_entries(
+                base_size,
+                recovered_size,
+                recovery_timestamp_unix_s,
+            )?;
+        }
+
+        Ok(store)
+    }
+
+    /// Append a non-empty batch of entries using the strict 6-step roll-forward commit protocol.
+    ///
+    /// On ANY error in Steps 1–5, the store permanently sets `poisoned = true` and returns `Err`
+    /// without mutating in-memory `tree_size`, `frontier`, or `root_hash`.
+    pub fn append_batch<E: AsRef<[u8]>>(
+        &mut self,
+        entries: &[E],
+        timestamp_unix_s: u64,
+    ) -> Result<BatchReceipt, StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
+        let pid = self.fs.current_pid();
+        if pid != self.owner_pid {
+            self.poisoned = true;
+            return Err(StoreError::ForkDetected {
+                expected_pid: self.owner_pid,
+                actual_pid: pid,
+            });
+        }
+        if entries.is_empty() {
+            return Err(StoreError::EmptyBatch);
+        }
+        if timestamp_unix_s == 0 {
+            return Err(StoreError::InvalidTimestamp);
+        }
+
+        let old_size = self.frontier.tree_size;
+        let new_size = old_size
+            .checked_add(entries.len() as u64)
+            .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
+
+        // Validate every entry length <= MAX_ENTRY_BYTES and precompute leaf hashes before I/O.
+        let mut new_leaf_hashes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let lh = VerifiedTlogCore::leaf_hash(&self.hasher, entry.as_ref())?;
+            new_leaf_hashes.push(lh);
+        }
+
+        match self.append_batch_durable(
+            entries,
+            &new_leaf_hashes,
+            old_size,
+            new_size,
+            timestamp_unix_s,
+        ) {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Current durably committed tree size.
+    pub fn tree_size(&self) -> u64 {
+        self.frontier.tree_size
+    }
+
+    /// Current durably committed Merkle root hash.
+    pub fn root_hash(&self) -> Hash32 {
+        self.root_hash
+    }
+
+    /// Current compact O(log n) right-edge Merkle frontier (`<= 64` hashes).
+    pub fn frontier(&self) -> &Frontier {
+        &self.frontier
+    }
+
+    /// C2SP log origin bytes.
+    pub fn origin(&self) -> &[u8] {
+        &self.origin
+    }
+
+    /// Root store directory path (`<root>`).
+    pub fn root_dir(&self) -> &str {
+        &self.root_dir
+    }
+
+    /// Public serving directory path (`<root>/public`).
+    pub fn public_dir(&self) -> &str {
+        &self.public_dir
+    }
+
+    /// Private staging directory path (`<root>/staging`).
+    pub fn staging_dir(&self) -> &str {
+        &self.staging_dir
+    }
+
+    /// Returns `true` if the store has permanently fail-stopped after an I/O or fork error.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Latest durably published signed checkpoint note bytes (`None` for an empty fresh log).
+    pub fn checkpoint_bytes(&self) -> Option<&[u8]> {
+        self.checkpoint_bytes.as_deref()
+    }
+
+    /// Shared reference to the underlying [`StoreFs`] capability.
+    pub fn fs(&self) -> &F {
+        &self.fs
+    }
+
+    /// Shared reference to the [`HashOracle`].
+    pub fn hasher(&self) -> &H {
+        &self.hasher
+    }
+
+    /// Shared reference to the [`SignatureOracle`].
+    pub fn verifier(&self) -> &V {
+        &self.verifier
+    }
+
+    /// Shared reference to the [`CheckpointSigner`].
+    pub fn signer(&self) -> &S {
+        &self.signer
+    }
+
+    /// Close the store, releasing the directory lock before returning the [`StoreFs`] capability.
+    pub fn into_fs(self) -> F {
+        drop(self._dir_lock);
+        self.fs
+    }
+
+    /// Steps 1–6 of the roll-forward commit protocol.
+    /// Any error returned before Step 6 leaves in-memory state untouched and triggers poisoning.
+    fn append_batch_durable<E: AsRef<[u8]>>(
+        &mut self,
+        entries: &[E],
+        new_leaf_hashes: &[Hash32],
+        old_size: u64,
+        new_size: u64,
+        timestamp_unix_s: u64,
+    ) -> Result<BatchReceipt, StoreError> {
+        // Step 1 (Entry bundles FIRST — the de facto WAL).
+        let completed_bundles = self.write_entry_bundles(entries, old_size)?;
+
+        // Step 2 (Hash tiles SECOND — levels 0..=7).
+        let completed_tiles = self.write_hash_tiles(old_size, new_leaf_hashes)?;
+
+        // Step 3 (Hard Gate): ALL file + directory syncs in Steps 1–2 have succeeded.
+        let (candidate_frontier, candidate_root) =
+            advance_frontier(&self.hasher, &self.frontier, new_leaf_hashes)?;
+
+        // Step 4 (Sign + Self-Verify + Stage) & Step 5 (Atomic Publish + sync_dir).
+        let cp_bytes =
+            self.sign_and_publish_checkpoint(new_size, candidate_root, timestamp_unix_s)?;
+
+        // Step 6 (Post-Commit Only): advance in-memory state, then best-effort GC superseded partials.
+        self.frontier = candidate_frontier;
+        self.root_hash = candidate_root;
+        self.checkpoint_bytes = Some(cp_bytes.clone());
+
+        self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
+
+        Ok(BatchReceipt {
+            start_index: old_size,
+            end_size: new_size,
+            root_hash: candidate_root,
+            checkpoint_bytes: cp_bytes,
+        })
+    }
+
+    /// Roll-forward recovery from durable entry bundles covering `base_size..recovered_size`.
+    fn roll_forward_from_entries(
+        &mut self,
+        base_size: u64,
+        recovered_size: u64,
+        recovery_timestamp_unix_s: u64,
+    ) -> Result<(), StoreError> {
+        let tile_w = TILE_WIDTH as u64;
+        let start_bundle = base_size / tile_w;
+        let base_rem = (base_size % tile_w) as usize;
+        let end_full_bundles = recovered_size / tile_w;
+        let end_rem = (recovered_size % tile_w) as usize;
+
+        let new_count = (recovered_size - base_size) as usize;
+        let mut recovered_leaf_hashes = Vec::with_capacity(new_count);
+        let mut completed_bundles = Vec::new();
+
+        // If base_size splits `start_bundle`, load the authenticated level-0 partial tile so we
+        // verify that the extended durable bundle preserves every already-committed prefix entry.
+        let base_prefix_hashes = if base_rem > 0 {
+            Some(read_hash_tile(
+                &self.fs,
+                &self.public_dir,
+                0,
+                start_bundle,
+                Some(base_rem as u8),
+            )?)
+        } else {
+            None
+        };
+
+        // Decode all full bundles from `start_bundle..end_full_bundles`, rewriting each uncommitted
+        // bundle to a fresh synced file + synced ancestor directory chain so a prior ProcessKill
+        // before sync_dir (or after EIO) can never lose the bundle on a subsequent PowerLoss.
+        for bundle_idx in start_bundle..end_full_bundles {
+            let rel = encode_tile_path_str(TilePath::EntryBundle {
+                index: bundle_idx,
+                partial_width: None,
+            })?;
+            let raw = self.fs.read_file(&join_path(&self.public_dir, &rel))?;
+            let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, TILE_WIDTH)?;
+            if bundle_idx == start_bundle && base_rem > 0 {
+                verify_prefix_hashes(
+                    &self.hasher,
+                    &decoded[..base_rem],
+                    base_prefix_hashes.as_deref().unwrap_or(&[]),
+                )?;
+                for entry in &decoded[base_rem..] {
+                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
+                }
+                completed_bundles.push(bundle_idx);
+            } else {
+                for entry in &decoded {
+                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
+                }
+            }
+            self.write_public_object_atomic(&rel, &raw)?;
+        }
+
+        // Decode and durably re-sync the trailing partial bundle at `end_full_bundles` if `end_rem > 0`.
+        if end_rem > 0 {
+            let rel = encode_tile_path_str(TilePath::EntryBundle {
+                index: end_full_bundles,
+                partial_width: Some(end_rem as u8),
+            })?;
+            let raw = self.fs.read_file(&join_path(&self.public_dir, &rel))?;
+            let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, end_rem)?;
+            if end_full_bundles == start_bundle && base_rem > 0 {
+                verify_prefix_hashes(
+                    &self.hasher,
+                    &decoded[..base_rem],
+                    base_prefix_hashes.as_deref().unwrap_or(&[]),
+                )?;
+                for entry in &decoded[base_rem..] {
+                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
+                }
+            } else {
+                for entry in &decoded {
+                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
+                }
+            }
+            self.write_public_object_atomic(&rel, &raw)?;
+        }
+
+        // Step 2: regenerate and sync all affected right-edge hash tiles (levels 0..=7).
+        let completed_tiles = self.write_hash_tiles(base_size, &recovered_leaf_hashes)?;
+
+        // Advance frontier deterministically.
+        let (candidate_frontier, candidate_root) =
+            advance_frontier(&self.hasher, &self.frontier, &recovered_leaf_hashes)?;
+
+        // Defense-in-depth: confirm on-disk right-edge tiles reconstruct candidate_root.
+        let check_frontier = reconstruct_frontier_from_tiles(
+            &self.fs,
+            &self.hasher,
+            &self.public_dir,
+            recovered_size,
+        )?;
+        if frontier_fold(&self.hasher, &check_frontier) != candidate_root {
+            return Err(StoreError::Corruption(
+                "regenerated right-edge tiles disagree with recovered root hash".to_string(),
+            ));
+        }
+
+        // Steps 4–5: sign, self-verify, stage, rename, and sync public/.
+        let cp_bytes = self.sign_and_publish_checkpoint(
+            recovered_size,
+            candidate_root,
+            recovery_timestamp_unix_s,
+        )?;
+
+        // Step 6: update in-memory state and best-effort GC superseded partials.
+        self.frontier = candidate_frontier;
+        self.root_hash = candidate_root;
+        self.checkpoint_bytes = Some(cp_bytes);
+        self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
+
+        Ok(())
+    }
+
+    /// Step 1: Write all extended/new partial and full entry bundles in ascending index order.
+    /// Returns the indices of bundles that transitioned from partial to full in this batch.
+    fn write_entry_bundles<E: AsRef<[u8]>>(
+        &mut self,
+        entries: &[E],
+        old_size: u64,
+    ) -> Result<Vec<u64>, StoreError> {
+        let mut completed_bundles = Vec::new();
+        let mut bundle_idx = old_size / (TILE_WIDTH as u64);
+        let old_rem = (old_size % (TILE_WIDTH as u64)) as usize;
+        let mut cursor = 0usize;
+
+        if old_rem > 0 {
+            let existing_rel = encode_tile_path_str(TilePath::EntryBundle {
+                index: bundle_idx,
+                partial_width: Some(old_rem as u8),
+            })?;
+            let existing_raw = self
+                .fs
+                .read_file(&join_path(&self.public_dir, &existing_rel))?;
+            let mut bundle_entries = VerifiedTlogCore::decode_entry_bundle(&existing_raw, old_rem)?;
+
+            let take = (TILE_WIDTH - old_rem).min(entries.len());
+            for entry in &entries[..take] {
+                bundle_entries.push(entry.as_ref().to_vec());
+            }
+
+            let new_w = bundle_entries.len();
+            let encoded = VerifiedTlogCore::encode_entry_bundle(&bundle_entries)?;
+            let partial_width = if new_w == TILE_WIDTH {
+                completed_bundles.push(bundle_idx);
+                None
+            } else {
+                Some(new_w as u8)
+            };
+            let rel = encode_tile_path_str(TilePath::EntryBundle {
+                index: bundle_idx,
+                partial_width,
+            })?;
+            self.write_public_object_atomic(&rel, &encoded)?;
+
+            cursor += take;
+            bundle_idx += 1;
+        }
+
+        while cursor < entries.len() {
+            let take = TILE_WIDTH.min(entries.len() - cursor);
+            let bundle_entries: Vec<Vec<u8>> = entries[cursor..cursor + take]
+                .iter()
+                .map(|e| e.as_ref().to_vec())
+                .collect();
+            let encoded = VerifiedTlogCore::encode_entry_bundle(&bundle_entries)?;
+            let partial_width = if take == TILE_WIDTH {
+                None
+            } else {
+                Some(take as u8)
+            };
+            let rel = encode_tile_path_str(TilePath::EntryBundle {
+                index: bundle_idx,
+                partial_width,
+            })?;
+            self.write_public_object_atomic(&rel, &encoded)?;
+
+            cursor += take;
+            bundle_idx += 1;
+        }
+
+        Ok(completed_bundles)
+    }
+
+    /// Step 2: Compute and durably write all affected level `0..=7` full and partial hash tiles.
+    /// Returns `(level, tile_idx)` pairs that transitioned from partial to full in this batch.
+    fn write_hash_tiles(
+        &mut self,
+        old_size: u64,
+        new_leaf_hashes: &[Hash32],
+    ) -> Result<Vec<(u8, u64)>, StoreError> {
+        let mut completed_tiles = Vec::new();
+        let mut to_append: Vec<Hash32> = new_leaf_hashes.to_vec();
+
+        for level in 0..=MAX_TILE_LEVEL_U64 {
+            if to_append.is_empty() {
+                break;
+            }
+            let old_count = old_size >> (8 * u32::from(level));
+            let mut tile_idx = old_count / (TILE_WIDTH as u64);
+            let old_rem = (old_count % (TILE_WIDTH as u64)) as usize;
+            let mut cursor = 0usize;
+            let mut next_level_hashes = Vec::new();
+
+            if old_rem > 0 {
+                let mut tile_hashes = read_hash_tile(
+                    &self.fs,
+                    &self.public_dir,
+                    level,
+                    tile_idx,
+                    Some(old_rem as u8),
+                )?;
+                let take = (TILE_WIDTH - old_rem).min(to_append.len());
+                tile_hashes.extend_from_slice(&to_append[..take]);
+
+                let new_w = tile_hashes.len();
+                let raw = serialize_hash_tile(&tile_hashes);
+                let partial_width = if new_w == TILE_WIDTH {
+                    completed_tiles.push((level, tile_idx));
+                    next_level_hashes.push(balanced_root(&self.hasher, &tile_hashes)?);
+                    None
+                } else {
+                    Some(new_w as u8)
+                };
+                let rel = encode_tile_path_str(TilePath::HashTile {
+                    level,
+                    index: tile_idx,
+                    partial_width,
+                })?;
+                self.write_public_object_atomic(&rel, &raw)?;
+
+                cursor += take;
+                tile_idx += 1;
+            }
+
+            while cursor < to_append.len() {
+                let take = TILE_WIDTH.min(to_append.len() - cursor);
+                let slice = &to_append[cursor..cursor + take];
+                let raw = serialize_hash_tile(slice);
+                let partial_width = if take == TILE_WIDTH {
+                    next_level_hashes.push(balanced_root(&self.hasher, slice)?);
+                    None
+                } else {
+                    Some(take as u8)
+                };
+                let rel = encode_tile_path_str(TilePath::HashTile {
+                    level,
+                    index: tile_idx,
+                    partial_width,
+                })?;
+                self.write_public_object_atomic(&rel, &raw)?;
+
+                cursor += take;
+                tile_idx += 1;
+            }
+
+            to_append = next_level_hashes;
+        }
+
+        Ok(completed_tiles)
+    }
+
+    /// Steps 4 & 5: Sign checkpoint, self-verify via `VerifiedTlogCore::verify_checkpoint_note`,
+    /// write & sync `staging/checkpoint.tmp`, atomically rename to `public/checkpoint`, and sync `public/`.
+    fn sign_and_publish_checkpoint(
+        &mut self,
+        tree_size: u64,
+        root_hash: Hash32,
+        timestamp_unix_s: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        let cp_bytes =
+            self.signer
+                .sign_checkpoint(&self.origin, tree_size, root_hash, timestamp_unix_s)?;
+        let verified = VerifiedTlogCore::verify_checkpoint_note(
+            &self.hasher,
+            &self.verifier,
+            &cp_bytes,
+            &self.origin,
+            self.signer.required_vkeys(),
+        )?;
+        if verified.tree_size() != tree_size || verified.root_hash() != root_hash {
+            return Err(StoreError::CheckpointMismatch(format!(
+                "signer returned tree_size={}, expected {tree_size}",
+                verified.tree_size()
+            )));
+        }
+
+        let staging_cp = join_path(&self.staging_dir, "checkpoint.tmp");
+        let public_cp = join_path(&self.public_dir, "checkpoint");
+        self.fs.write_file_and_sync(&staging_cp, &cp_bytes)?;
+        self.fs.rename(&staging_cp, &public_cp)?;
+        self.fs.sync_dir(&self.public_dir)?;
+
+        Ok(cp_bytes)
+    }
+
+    /// Stage `data` in `<root>/staging/`, sync it, create missing dirs under `public/`,
+    /// atomically rename into `public/<rel_path>`, and sync the entire ancestor directory chain
+    /// from the immediate parent up through `public/` (closing ProcessKill -> PowerLoss dcache holes).
+    fn write_public_object_atomic(
+        &mut self,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<(), StoreError> {
+        self.staging_seq = self.staging_seq.wrapping_add(1);
+        let tmp_path = join_path(&self.staging_dir, &format!("obj-{}.tmp", self.staging_seq));
+
+        self.fs.write_file_and_sync(&tmp_path, data)?;
+
+        let dst_path = join_path(&self.public_dir, rel_path);
+        let rel_parent = parent_dir(rel_path).unwrap_or("");
+        if !rel_parent.is_empty() {
+            let _ = self
+                .fs
+                .mkdir_all_and_sync_new(&self.public_dir, rel_parent)?;
+        }
+
+        self.fs.rename(&tmp_path, &dst_path)?;
+
+        sync_dir_chain(&mut self.fs, &self.public_dir, rel_parent)?;
+        Ok(())
+    }
+
+    /// Step 6 best-effort GC: remove superseded partial files strictly covered by a now-durable
+    /// full bundle/tile AND the already-durable checkpoint. Failures here never fail a committed batch.
+    fn cleanup_superseded_partials(
+        &mut self,
+        completed_bundles: &[u64],
+        completed_tiles: &[(u8, u64)],
+    ) {
+        for &bundle_idx in completed_bundles {
+            if let Ok(base_rel) = encode_tile_path_str(TilePath::EntryBundle {
+                index: bundle_idx,
+                partial_width: None,
+            }) {
+                self.remove_partial_dir_files(&format!("{base_rel}.p"));
+            }
+        }
+        for &(level, tile_idx) in completed_tiles {
+            if let Ok(base_rel) = encode_tile_path_str(TilePath::HashTile {
+                level,
+                index: tile_idx,
+                partial_width: None,
+            }) {
+                self.remove_partial_dir_files(&format!("{base_rel}.p"));
+            }
+        }
+    }
+
+    fn remove_partial_dir_files(&mut self, partial_dir_rel: &str) {
+        let partial_dir = join_path(&self.public_dir, partial_dir_rel);
+        let Ok(true) = self.fs.exists(&partial_dir) else {
+            return;
+        };
+        let Ok(names) = self.fs.list_dir(&partial_dir) else {
+            return;
+        };
+        let mut removed_any = false;
+        for name in names {
+            let file_path = join_path(&partial_dir, &name);
+            if self.fs.remove_file(&file_path).is_ok() {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let _ = self.fs.sync_dir(&partial_dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared internal helpers (used by `store.rs` and `proofs.rs`)
+// ---------------------------------------------------------------------------
+
+fn ensure_dir_synced<F: StoreFs>(fs: &mut F, root: &str, rel_dir: &str) -> Result<(), StoreError> {
+    let _ = fs.mkdir_all_and_sync_new(root, rel_dir)?;
+    sync_dir_chain(fs, root, rel_dir)
+}
+
+/// Syncs every directory from `root/rel_dir` upward through `root` (inclusive) so that
+/// directory entries created before a `ProcessKill` are guaranteed durable before `PowerLoss`.
+fn sync_dir_chain<F: StoreFs>(fs: &mut F, root: &str, rel_dir: &str) -> Result<(), StoreError> {
+    let mut dirs = Vec::new();
+    let mut cur = root.trim_end_matches('/').to_string();
+    dirs.push(cur.clone());
+    for comp in rel_dir.split('/').filter(|c| !c.is_empty()) {
+        cur = join_path(&cur, comp);
+        dirs.push(cur.clone());
+    }
+    for dir in dirs.iter().rev() {
+        fs.sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn verify_prefix_hashes<H: HashOracle>(
+    hasher: &H,
+    entries: &[Vec<u8>],
+    expected_hashes: &[Hash32],
+) -> Result<(), StoreError> {
+    if entries.len() != expected_hashes.len() {
+        return Err(StoreError::Corruption(format!(
+            "entry bundle prefix length {} disagrees with committed tile width {}",
+            entries.len(),
+            expected_hashes.len()
+        )));
+    }
+    for (i, (entry, expected)) in entries.iter().zip(expected_hashes.iter()).enumerate() {
+        let actual = VerifiedTlogCore::leaf_hash(hasher, entry)?;
+        if actual != *expected {
+            return Err(StoreError::Corruption(format!(
+                "durable entry bundle disagrees with committed leaf hash at offset {i}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn scan_right_edge_entries<F: StoreFs>(
+    fs: &F,
+    public_dir: &str,
+    base_size: u64,
+) -> Result<u64, StoreError> {
+    let mut bundle_idx = base_size / (TILE_WIDTH as u64);
+
+    loop {
+        let rel = encode_tile_path_str(TilePath::EntryBundle {
+            index: bundle_idx,
+            partial_width: None,
+        })?;
+        let full_path = join_path(public_dir, &rel);
+        if fs.exists(&full_path)? {
+            bundle_idx = bundle_idx
+                .checked_add(1)
+                .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
+        } else {
+            break;
+        }
+    }
+
+    let base_rel = encode_tile_path_str(TilePath::EntryBundle {
+        index: bundle_idx,
+        partial_width: None,
+    })?;
+    let partial_dir_rel = format!("{base_rel}.p");
+    let partial_dir = join_path(public_dir, &partial_dir_rel);
+
+    let mut max_partial: u8 = 0;
+    if fs.exists(&partial_dir)? {
+        for name in fs.list_dir(&partial_dir)? {
+            let candidate_rel = format!("{partial_dir_rel}/{name}");
+            match VerifiedTlogCore::decode_tile_path(candidate_rel.as_bytes()) {
+                Ok(TilePath::EntryBundle {
+                    index,
+                    partial_width: Some(w),
+                }) if index == bundle_idx => {
+                    if w > max_partial {
+                        max_partial = w;
+                    }
+                }
+                _ => {
+                    return Err(StoreError::Corruption(format!(
+                        "unexpected non-canonical entry in '{partial_dir}': '{name}'"
+                    )));
+                }
+            }
+        }
+    }
+
+    let full_entries = bundle_idx
+        .checked_mul(TILE_WIDTH as u64)
+        .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
+    let recovered = full_entries
+        .checked_add(u64::from(max_partial))
+        .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
+    Ok(recovered)
+}
+
+/// RFC 9162 interior node hash: `SHA-256(0x01 || left || right)`.
+pub(crate) fn hash_node<H: HashOracle>(hasher: &H, left: &Hash32, right: &Hash32) -> Hash32 {
+    let mut buf = [0u8; 1 + 2 * HASH_LEN];
+    buf[0] = 1u8;
+    buf[1..1 + HASH_LEN].copy_from_slice(&left.0);
+    buf[1 + HASH_LEN..].copy_from_slice(&right.0);
+    hasher.sha256(&buf)
+}
+
+/// Largest power of two strictly less than `n` (`n >= 2`), overflow-free across all `u64`.
+pub(crate) fn lp2_u64(n: u64) -> u64 {
+    debug_assert!(n >= 2);
+    1u64 << (63 - (n - 1).leading_zeros())
+}
+
+/// Complete balanced binary Merkle root of a non-empty power-of-two slice of subtree hashes.
+pub(crate) fn balanced_root<H: HashOracle>(
+    hasher: &H,
+    hashes: &[Hash32],
+) -> Result<Hash32, StoreError> {
+    if hashes.is_empty() || !hashes.len().is_power_of_two() {
+        return Err(StoreError::Corruption(format!(
+            "balanced_root requires non-empty power-of-two slice, got {}",
+            hashes.len()
+        )));
+    }
+    if hashes.len() == 1 {
+        return Ok(hashes[0]);
+    }
+    let mut level: Vec<Hash32> = hashes.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.as_chunks::<2>().0 {
+            next.push(hash_node(hasher, &pair[0], &pair[1]));
+        }
+        level = next;
+    }
+    Ok(level[0])
+}
+
+/// Right-to-left fold of canonical frontier peaks (`spec_frontier_root`).
+pub(crate) fn frontier_fold<H: HashOracle>(hasher: &H, frontier: &Frontier) -> Hash32 {
+    if frontier.hashes.is_empty() {
+        return hasher.sha256(&[]);
+    }
+    let mut i = frontier.hashes.len() - 1;
+    let mut root = frontier.hashes[i];
+    while i > 0 {
+        i -= 1;
+        root = hash_node(hasher, &frontier.hashes[i], &root);
+    }
+    root
+}
+
+/// O(log n) canonical frontier append for a single leaf hash.
+fn frontier_push<H: HashOracle>(
+    hasher: &H,
+    frontier: &mut Frontier,
+    leaf_hash: Hash32,
+) -> Result<(), StoreError> {
+    if frontier.tree_size == u64::MAX {
+        return Err(StoreError::Append(AppendError::TreeSizeOverflow));
+    }
+    let mut size = frontier.tree_size;
+    let mut h = leaf_hash;
+    while size & 1 == 1 {
+        let peak = frontier.hashes.pop().ok_or_else(|| {
+            StoreError::Corruption("corrupt frontier: missing peak for trailing 1-bit".to_string())
+        })?;
+        h = hash_node(hasher, &peak, &h);
+        size >>= 1;
+    }
+    frontier.hashes.push(h);
+    frontier.tree_size += 1;
+    Ok(())
+}
+
+/// Advance a cloned frontier by `leaf_hashes` and compute the resulting tree root.
+fn advance_frontier<H: HashOracle>(
+    hasher: &H,
+    base: &Frontier,
+    leaf_hashes: &[Hash32],
+) -> Result<(Frontier, Hash32), StoreError> {
+    let mut candidate = base.clone();
+    for &lh in leaf_hashes {
+        frontier_push(hasher, &mut candidate, lh)?;
+    }
+    let root = frontier_fold(hasher, &candidate);
+    Ok((candidate, root))
+}
+
+/// Encode a C2SP [`TilePath`] to its canonical UTF-8 relative path string.
+pub(crate) fn encode_tile_path_str(path: TilePath) -> Result<String, StoreError> {
+    let bytes = VerifiedTlogCore::encode_tile_path(path)?;
+    String::from_utf8(bytes).map_err(|_| {
+        StoreError::Corruption("encoded C2SP tile path was not valid UTF-8".to_string())
+    })
+}
+
+/// Serialize a slice of `Hash32` entries into raw C2SP hash tile bytes.
+pub(crate) fn serialize_hash_tile(hashes: &[Hash32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hashes.len() * HASH_LEN);
+    for h in hashes {
+        out.extend_from_slice(&h.0);
+    }
+    out
+}
+
+/// Parse raw C2SP hash tile bytes, verifying exact byte length (`expected_count * 32`).
+pub(crate) fn parse_hash_tile_bytes(
+    bytes: &[u8],
+    expected_count: usize,
+    path_desc: &str,
+) -> Result<Vec<Hash32>, StoreError> {
+    let expected_bytes = expected_count * HASH_LEN;
+    if bytes.len() != expected_bytes {
+        return Err(StoreError::Corruption(format!(
+            "hash tile '{path_desc}' has {} bytes, expected {expected_bytes}",
+            bytes.len()
+        )));
+    }
+    let mut hashes = Vec::with_capacity(expected_count);
+    for chunk in bytes.as_chunks::<HASH_LEN>().0 {
+        hashes.push(Hash32(*chunk));
+    }
+    Ok(hashes)
+}
+
+/// Read and parse a full or partial hash tile from `<public_dir>/tile/<L>/<N>[.p/<W>]`.
+pub(crate) fn read_hash_tile<F: StoreFs>(
+    fs: &F,
+    public_dir: &str,
+    level: u8,
+    index: u64,
+    partial_width: Option<u8>,
+) -> Result<Vec<Hash32>, StoreError> {
+    let rel = encode_tile_path_str(TilePath::HashTile {
+        level,
+        index,
+        partial_width,
+    })?;
+    let full_path = join_path(public_dir, &rel);
+    let raw = fs.read_file(&full_path)?;
+    let expected_count = match partial_width {
+        Some(w) => usize::from(w),
+        None => TILE_WIDTH,
+    };
+    parse_hash_tile_bytes(&raw, expected_count, &full_path)
+}
+
+/// Reconstruct the compact O(log n) right-edge [`Frontier`] (`<= 64` peaks) using at most 8 tile reads.
+pub(crate) fn reconstruct_frontier_from_tiles<F: StoreFs, H: HashOracle>(
+    fs: &F,
+    hasher: &H,
+    public_dir: &str,
+    tree_size: u64,
+) -> Result<Frontier, StoreError> {
+    let mut peaks = Vec::new();
+    if tree_size == 0 {
+        return Ok(Frontier {
+            tree_size: 0,
+            hashes: peaks,
+        });
+    }
+
+    for level in (0..=MAX_TILE_LEVEL_U64).rev() {
+        let w = VerifiedTlogCore::tile_partial_width(tree_size, level);
+        if w == 0 {
+            continue;
+        }
+        let tile_idx = VerifiedTlogCore::tile_full_count(tree_size, level);
+        let hashes = read_hash_tile(fs, public_dir, level, tile_idx, Some(w))?;
+        let mut offset = 0usize;
+        for bit in (0..8u32).rev() {
+            let chunk = 1usize << bit;
+            if usize::from(w) & chunk != 0 {
+                let peak = balanced_root(hasher, &hashes[offset..offset + chunk])?;
+                peaks.push(peak);
+                offset += chunk;
+            }
+        }
+    }
+
+    Ok(Frontier {
+        tree_size,
+        hashes: peaks,
+    })
+}

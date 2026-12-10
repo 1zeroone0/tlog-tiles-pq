@@ -1,0 +1,17 @@
+[package]
+name = "verify-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "verify-proof"
+path = "src/main.rs"
+
+[dependencies]
+tlog-core.workspace = true
+tlog-crypto.workspace = true
+tlog-store.workspace = true
