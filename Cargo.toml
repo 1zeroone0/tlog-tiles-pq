@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/tlog-core",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_only)',
+    'cfg(verus_keep_ghost)',
+    'cfg(verus_keep_ghost_body)',
+    'cfg(verus_verify_core)',
+] }
+
+[workspace.dependencies]
+vstd = "=0.0.0-2026-10-18-0147"

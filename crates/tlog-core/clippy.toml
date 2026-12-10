@@ -1,0 +1,16 @@
+# Mechanical enforcement of Ocap / Joshi DST determinism rules on the verified core.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Randomized RandomState breaks determinism; use BTreeMap or Vec" },
+    { path = "std::collections::HashSet", reason = "Randomized RandomState breaks determinism; use BTreeSet or Vec" },
+    { path = "std::time::SystemTime", reason = "No ambient wall clock in pure verified core" },
+    { path = "std::time::Instant", reason = "No ambient monotonic clock in pure verified core" },
+    { path = "std::fs::File", reason = "No direct filesystem I/O in pure verified core" },
+    { path = "std::net::TcpStream", reason = "No network I/O in pure verified core" },
+    { path = "std::net::UdpSocket", reason = "No network I/O in pure verified core" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "No threads in pure verified core" },
+    { path = "std::env::var", reason = "No ambient environment reads in pure verified core" },
+    { path = "std::process::Command::new", reason = "No subprocess spawning in pure verified core" },
+]
