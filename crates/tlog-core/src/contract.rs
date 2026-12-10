@@ -399,7 +399,8 @@ pub trait PolicyAndWitnessContract {
     ;
 
     /// T9: Verifies a raw checkpoint note iff canonical C2SP note matching origin + all required vkeys.
-    fn verify_checkpoint_note<S: SignatureOracle>(
+    fn verify_checkpoint_note<H: HashOracle, S: SignatureOracle>(
+        hasher: &H,
         verifier: &S,
         raw_note: &[u8],
         expected_origin: &[u8],

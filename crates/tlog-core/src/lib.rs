@@ -9,6 +9,7 @@
 
 pub mod contract;
 pub mod merkle;
+pub mod policy_witness;
 pub mod spec;
 pub mod tile_bundle;
 
@@ -27,7 +28,9 @@ pub struct VerifiedTlogCore;
 /// Compile-time proof that [`VerifiedTlogCore`] implements every locked contract it claims.
 const _: fn() = || {
     fn implements_locked_contracts<
-        T: contract::MerkleContract + contract::TileAndBundleContract,
+        T: contract::MerkleContract
+            + contract::TileAndBundleContract
+            + contract::PolicyAndWitnessContract,
     >() {
     }
     implements_locked_contracts::<VerifiedTlogCore>();

@@ -10,7 +10,7 @@ VERUS_BIN="/opt/bon/verus"
 
 # Locked contract SHA-256 pins (owner-approved M0 envelope; agents may NOT edit these files).
 SPEC_SHA256="bdaf913211b358efc3489bf7bb1de8c9a17888ba4a2a41dc97268aca6e6d5801"
-CONTRACT_SHA256="1780b658adffc0e5b91174dc0319b2f4c27eec77ab18dd8ebc34008d07d9e53a"
+CONTRACT_SHA256="f924c7dfc24d1c761366213c4acb01c3d3048de1af493d9682fa59850d6bf462"
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then

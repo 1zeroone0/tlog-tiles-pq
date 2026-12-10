@@ -28,3 +28,13 @@ Fable 5.2 (`claude --model fable --effort high --tools Read,Glob,Grep`) attacked
 - Fable 5.2 implemented and formally proved `MerkleContract` (T1–T7, finite-set collision extraction, O(log n) `frontier_append`, `leaf_hash`, recursive inclusion/consistency verifiers) and `TileAndBundleContract` (bidirectional tile path + entry bundle codecs, `u64` tile geometry) against the SHA-256-locked contract (`spec.rs`, `contract.rs` untouched).
 - Independent `./scripts/check.sh` run passed in 3.7s warm: 0 banned constructs, `clippy -D warnings`, 12 stock-Rust unit tests, **162 verified, 0 errors** in Verus, exact 1-error sentinel failing exclusively at `lib.rs:95`.
 - 44 mutation foils planted in scratch: 43/44 rejected by Verus (1 survivor was behaviour-equivalent overflow bound).
+
+## 2026-12-09 — Triangulation Intersection C Catch (`verify_checkpoint_note` Missing `HashOracle`)
+- Policy & Witness Verus Builder (`4a201983`) cleanly caught an objective contract impossibility before writing a line of code: `verify_checkpoint_note` required proving `spec_vkey_wf(vk)` (`vk.key_id == spec_key_id(...)` over uninterpreted `spec_sha256`), yet took only `<S: SignatureOracle>` with no `HashOracle` and unsealed `VerifierKey`.
+- Applied Option A (strictest Ocap boundary, `spec.rs` untouched): amended `verify_checkpoint_note<H: HashOracle, S: SignatureOracle>(hasher: &H, verifier: &S, ...)` in `contract.rs` and re-pinned `CONTRACT_SHA256` (`f924c7df...`) in `scripts/check.sh`.
+
+## 2026-12-09 — M1b Complete: `policy_witness.rs` + 23 Blind Counterexample Tests (`258 verified, 0 errors`)
+- Switched smoothly to two parallel Neon 4 subagents after Fable hit its 5-hour quota (resets 9:30pm).
+- `Policy Witness Verus Builder` (`4a201983`) implemented and formally verified `crates/tlog-core/src/policy_witness.rs` (`impl PolicyAndWitnessContract for VerifiedTlogCore`) and tightened `lib.rs`'s compile-time bound to all 3 locked traits.
+- `Blind Counterexample Test Writer` (`d0db75b5`) wrote 23 blind tests (`crates/tlog-core/tests/blind_counterexamples.rs`) strictly from `spec.rs`, `contract.rs`, and the 4 verbatim C2SP specs (never reading impl modules) — **23/23 passed on the very first run**, including verbatim C2SP `example.com/foo+530d903a+...` real SHA-256 key-ID verification and forged `VerifierKey` rejection.
+- Full `./scripts/check.sh` oracle passed cleanly: locked SHA-256 pins intact, 0 banned constructs, `cargo fmt`, `clippy -D warnings`, **35/35 stock-Rust tests**, **258 verified, 0 errors** in Verus (6.37s), exact 1-error sentinel failing exclusively at `lib.rs:98`.
