@@ -830,4 +830,84 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bitrot_in_existing_partial_entry_bundle_fails_append_without_signing() {
+        let fs = MemFs::new();
+        let origin = b"test.example/log".to_vec();
+        let signer = MockSigner::new();
+
+        let mut store = LogStore::open(
+            fs.clone(),
+            ToyHasher,
+            MockVerifier,
+            signer.clone(),
+            "/log",
+            origin,
+            1,
+        )
+        .expect("open");
+        store.append_batch(&[b"entry-0"], 10).expect("commit 1");
+        assert_eq!(signer.call_count(), 1);
+
+        // Corrupt 1 payload bit inside the existing partial entry bundle on disk.
+        let bundle_path = "/log/public/tile/entries/000.p/1";
+        let mut raw = fs.get_file(bundle_path).expect("partial bundle exists");
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        fs.put_file(bundle_path, raw);
+
+        // Next append must detect the prefix hash mismatch against L0 tile 000.p/1,
+        // poison the store, and NEVER sign a new checkpoint over corrupted history.
+        let err = store.append_batch(&[b"entry-1"], 11).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Corruption(_)),
+            "expected Corruption, got {err:?}"
+        );
+        assert!(store.is_poisoned());
+        assert_eq!(signer.call_count(), 1, "must not sign after bitrot");
+        assert_eq!(store.tree_size(), 1);
+    }
+
+    #[test]
+    fn inclusion_proof_falls_back_to_full_tile_after_partial_gc() {
+        let fs = MemFs::new();
+        let origin = b"test.example/log".to_vec();
+        let mut store = LogStore::open(
+            fs.clone(),
+            ToyHasher,
+            MockVerifier,
+            MockSigner::new(),
+            "/log",
+            origin,
+            1,
+        )
+        .expect("open");
+
+        let batch1: Vec<Vec<u8>> = (0..250)
+            .map(|i| format!("entry-{i}").into_bytes())
+            .collect();
+        let r250 = store.append_batch(&batch1, 10).expect("commit 250");
+        assert!(fs.exists("/log/public/tile/0/000.p/250").expect("exists"));
+
+        let batch2: Vec<Vec<u8>> = (250..300)
+            .map(|i| format!("entry-{i}").into_bytes())
+            .collect();
+        store.append_batch(&batch2, 11).expect("commit 300");
+
+        // Partial tile 000.p/250 is now GC'd and superseded by full tile 000.
+        assert!(!fs.exists("/log/public/tile/0/000.p/250").expect("exists"));
+        assert!(fs.exists("/log/public/tile/0/000").expect("exists"));
+
+        // Proving inclusion against historical checkpoint size=250 must succeed via full-tile fallback.
+        for idx in [0u64, 127, 249] {
+            let proof =
+                build_inclusion_proof_from_tiles(&fs, &ToyHasher, store.public_dir(), 250, idx)
+                    .expect("inclusion proof via full-tile fallback");
+            let entry = format!("entry-{idx}").into_bytes();
+            let lh = VerifiedTlogCore::leaf_hash(&ToyHasher, &entry).expect("leaf hash");
+            VerifiedTlogCore::verify_inclusion(&ToyHasher, idx, 250, lh, &proof, r250.root_hash)
+                .expect("verify historical inclusion");
+        }
+    }
 }

@@ -11,4 +11,4 @@ Principles live in compiler rules, Verus contracts, DST harnesses, and OS bounda
    - Maintain [`VERIFICATION.md`](VERIFICATION.md) ("What is not covered?") and [`LOG.md`](LOG.md) honestly.
 4. **Joshi DST:** Single-threaded `tick` loop, `SimDisk` (torn writes, bitrot, crash between any two writes, `fsync` failure), `SimClock`, and explicit `SeededRng` so any failure replays bit-for-bit by seed.
 5. **Sridharan (`copyconstruct`) Perf Discipline:** Gate optimizations with paired baseline-vs-candidate micro-benchmarks and open-loop bursty workloads (MMPP-2), judged by exact Wilcoxon signed-rank on per-round log-ratios—never single-run averages.
-6. **Zero-Verus Forkability:** `cargo test --workspace` compiles and passes on stock stable Rust (`verus!` ghost/proof code gated behind `--features verus`), while CI / `scripts/check.sh` runs `cargo-verus verify` + negative witnesses.
+6. **Zero-Verus Forkability:** `cargo test --workspace` compiles and passes on stock stable Rust (`vstd` erases `verus!` ghost/proof code cleanly without any Verus installation), while `scripts/check.sh` runs `cargo-verus verify` + exact-1-error non-vacuity sentinel.

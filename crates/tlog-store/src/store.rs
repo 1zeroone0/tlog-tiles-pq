@@ -17,6 +17,7 @@ use tlog_core::spec::{
     MAX_TILE_LEVEL_U64, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
+use vstd::prelude::Ghost;
 
 use crate::fs::{join_path, parent_dir, trim_trailing_slashes, FsError, StoreFs};
 
@@ -419,11 +420,6 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         &self.verifier
     }
 
-    /// Shared reference to the [`CheckpointSigner`].
-    pub fn signer(&self) -> &S {
-        &self.signer
-    }
-
     /// Close the store, releasing the directory lock before returning the [`StoreFs`] capability.
     pub fn into_fs(self) -> F {
         drop(self._dir_lock);
@@ -610,6 +606,14 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
                 .fs
                 .read_file(&join_path(&self.public_dir, &existing_rel))?;
             let mut bundle_entries = VerifiedTlogCore::decode_entry_bundle(&existing_raw, old_rem)?;
+            let expected_hashes = read_hash_tile(
+                &self.fs,
+                &self.public_dir,
+                0,
+                bundle_idx,
+                Some(old_rem as u8),
+            )?;
+            verify_prefix_hashes(&self.hasher, &bundle_entries, &expected_hashes)?;
 
             let take = (TILE_WIDTH - old_rem).min(entries.len());
             for entry in &entries[..take] {
@@ -1007,40 +1011,17 @@ pub(crate) fn frontier_fold<H: HashOracle>(hasher: &H, frontier: &Frontier) -> H
     root
 }
 
-/// O(log n) canonical frontier append for a single leaf hash.
-fn frontier_push<H: HashOracle>(
-    hasher: &H,
-    frontier: &mut Frontier,
-    leaf_hash: Hash32,
-) -> Result<(), StoreError> {
-    if frontier.tree_size == u64::MAX {
-        return Err(StoreError::Append(AppendError::TreeSizeOverflow));
-    }
-    let mut size = frontier.tree_size;
-    let mut h = leaf_hash;
-    while size & 1 == 1 {
-        let peak = frontier.hashes.pop().ok_or_else(|| {
-            StoreError::Corruption("corrupt frontier: missing peak for trailing 1-bit".to_string())
-        })?;
-        h = hash_node(hasher, &peak, &h);
-        size >>= 1;
-    }
-    frontier.hashes.push(h);
-    frontier.tree_size += 1;
-    Ok(())
-}
-
-/// Advance a cloned frontier by `leaf_hashes` and compute the resulting tree root.
+/// Advance a cloned frontier by `leaf_hashes` via Verus-verified `VerifiedTlogCore::frontier_append`.
 fn advance_frontier<H: HashOracle>(
     hasher: &H,
     base: &Frontier,
     leaf_hashes: &[Hash32],
 ) -> Result<(Frontier, Hash32), StoreError> {
     let mut candidate = base.clone();
+    let mut root = frontier_fold(hasher, &candidate);
     for &lh in leaf_hashes {
-        frontier_push(hasher, &mut candidate, lh)?;
+        root = VerifiedTlogCore::frontier_append(hasher, &mut candidate, lh, Ghost::assume_new())?;
     }
-    let root = frontier_fold(hasher, &candidate);
     Ok((candidate, root))
 }
 

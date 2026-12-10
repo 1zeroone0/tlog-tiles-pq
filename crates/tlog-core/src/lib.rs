@@ -43,7 +43,7 @@ mod non_vacuity {
 
     verus! {
         /// Proves all locked spec primitives are satisfiable and Verus checks assertions.
-        /// CI requires `--features non_vacuity_witness` to fail with EXACTLY 1 error at
+        /// `scripts/check.sh` requires `--features non_vacuity_witness` to fail with EXACTLY 1 error at
         /// the `NON_VACUITY_SENTINEL` line below (so an earlier assertion failure can never fake a pass).
         pub proof fn non_vacuity_witness_spec_is_satisfiable(
             h0: Hash32,
@@ -94,7 +94,7 @@ mod non_vacuity {
             reveal_with_fuel(spec_encode_entry_bundle, 3);
             assert(spec_encode_entry_bundle(seq![seq![0x41u8, 0x42u8]]) =~= seq![0u8, 2u8, 0x41u8, 0x42u8]);
 
-            // NON_VACUITY_SENTINEL: CI checks for 1 error at this exact line.
+            // NON_VACUITY_SENTINEL: `scripts/check.sh` checks for 1 error at this exact line.
             assert(false);
         }
     }

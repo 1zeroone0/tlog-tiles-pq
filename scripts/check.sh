@@ -51,7 +51,7 @@ scan_forbidden() {
   fi
 }
 
-scan_forbidden '\b(assume|admit|assume_specification)\b|assume_|axiom[[:space:]]+fn|verifier::external|external_body|exec_allows_no_decreases_clause|\bunsafe\b|cfg\([[:space:]]*verus_keep_ghost|#\[path|include!' crates/tlog-core/src "verification/soundness escape hatch"
+scan_forbidden '\b(assume|admit|assume_specification)\b|assume_|axiom[[:space:]]+fn|verifier::external|#\[verifier\(|external_body|exec_allows_no_decreases_clause|\bunsafe\b|cfg!?\([[:space:]]*(not\([[:space:]]*)?verus_keep_ghost|cfg!\([[:space:]]*debug_assertions|#\[path|include!' crates/tlog-core/src "verification/soundness escape hatch"
 scan_forbidden '\[patch' Cargo.toml "vstd/dependency patch override"
 if find crates/tlog-core -name 'build.rs' | grep -q .; then
   echo "ERROR: build.rs is forbidden in tlog-core!" >&2
@@ -73,16 +73,22 @@ if [[ ! -x "$VERUS_BIN/cargo-verus" ]]; then
   exit 1
 fi
 
+VERUS_OUT="$(mktemp)"
+WITNESS_OUT="$(mktemp)"
+trap 'rm -f "$VERUS_OUT" "$WITNESS_OUT"' EXIT
+
 RUSTUP_HOME="/opt/bon/rustup" \
 RUSTUP_TOOLCHAIN="1.99.1-aarch64-apple-darwin" \
 PATH="$VERUS_BIN:/opt/bon/cargo/bin:$PATH" \
-  "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml
+  "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml | tee "$VERUS_OUT"
+if ! grep -qE "verification results:: [1-9][0-9]* verified, 0 errors" "$VERUS_OUT"; then
+  echo "ERROR: cargo-verus verify did not report positive verified count with 0 errors!" >&2
+  exit 1
+fi
 
 echo "==> [5b/5] Exact-line non-vacuity sentinel check (MUST fail with exactly 1 error at NON_VACUITY_SENTINEL)"
 SENTINEL_LINE="$(grep -n '// NON_VACUITY_SENTINEL:' crates/tlog-core/src/lib.rs | head -n 1 | cut -d: -f1)"
 EXPECTED_LINE=$((SENTINEL_LINE + 1))
-WITNESS_OUT="$(mktemp)"
-trap 'rm -f "$WITNESS_OUT"' EXIT
 if RUSTUP_HOME="/opt/bon/rustup" \
    RUSTUP_TOOLCHAIN="1.99.1-aarch64-apple-darwin" \
    PATH="$VERUS_BIN:/opt/bon/cargo/bin:$PATH" \

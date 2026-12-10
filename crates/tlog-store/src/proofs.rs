@@ -329,7 +329,22 @@ impl<'a, F: StoreFs, H: HashOracle> TileReader<'a, F, H> {
                     "tile ({level}, {tile_idx}) out of bounds for tree_size={tree_size}"
                 )));
             };
-            let hashes = read_hash_tile(fs, public_dir, level, tile_idx, partial_width)?;
+            let hashes = match read_hash_tile(fs, public_dir, level, tile_idx, partial_width) {
+                Ok(h) => h,
+                Err(StoreError::Fs(crate::fs::FsError::NotFound(_))) => match partial_width {
+                    Some(w) => {
+                        let mut full = read_hash_tile(fs, public_dir, level, tile_idx, None)?;
+                        full.truncate(w as usize);
+                        full
+                    }
+                    None => {
+                        return Err(StoreError::Fs(crate::fs::FsError::NotFound(format!(
+                            "missing full hash tile ({level}, {tile_idx})"
+                        ))));
+                    }
+                },
+                Err(e) => return Err(e),
+            };
             slot.insert(hashes);
         }
         Ok(cache[&(level, tile_idx)].as_slice())

@@ -210,6 +210,42 @@ fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
         );
     }
 
+    // Historical inclusion proof against cp-5 after tile/0/000.p/5 was GC'd and replaced
+    // by full tile/0/000 (C2SP full-tile fallback).
+    assert!(
+        !Path::new(&public_dir_str).join("tile/0/000.p/5").exists(),
+        "partial tile 000.p/5 should be GC'd after full tile 000 publication"
+    );
+    assert!(Path::new(&public_dir_str).join("tile/0/000").exists());
+    let entry_0_path = tmp.path().join("entry-0.bin");
+    let out = run_cli(&[
+        "inclusion",
+        "--origin",
+        origin,
+        "--vkey",
+        &vkeys[0],
+        "--vkey",
+        &vkeys[1],
+        "--checkpoint",
+        cp5_str,
+        "--tiles",
+        &public_dir_str,
+        "--index",
+        "0",
+        "--entry",
+        entry_0_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(
+        out.status.success(),
+        "historical inclusion against cp-5 via full-tile fallback failed: stderr={}",
+        stderr_str(&out)
+    );
+    assert!(
+        stdout_str(&out).contains("OK inclusion index=0 tree_size=5"),
+        "stdout={}",
+        stdout_str(&out)
+    );
+
     // Tampered entry file must exit non-zero.
     let tampered_entry = tmp.path().join("tampered-entry.bin");
     fs::write(&tampered_entry, b"tampered-entry-256").expect("write tampered entry");

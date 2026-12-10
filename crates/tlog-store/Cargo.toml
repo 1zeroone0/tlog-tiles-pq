@@ -9,3 +9,4 @@ workspace = true
 
 [dependencies]
 tlog-core.workspace = true
+vstd.workspace = true

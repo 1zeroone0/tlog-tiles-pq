@@ -527,6 +527,7 @@ fn adversarial_rejections_bitflip_origin_zero_ts_extension_injection() {
 }
 
 #[test]
+#[ignore = "requires Go 1.27+ and filippo.io/torchwood module; run with `cargo test -p tlog-crypto -- --ignored`"]
 fn rust_signed_hybrid_checkpoint_verifies_in_go_torchwood_v0_11_0() {
     let origin = "example.com/rust-to-go-pq";
     let ed_key = Ed25519Key::from_seed(origin.as_bytes().to_vec(), [0x91; 32]).expect("ed key");

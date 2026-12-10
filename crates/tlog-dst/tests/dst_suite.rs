@@ -3014,3 +3014,157 @@ fn differential_tile_proofs_match_raw_rfc9162_prover_1_to_600() {
     };
     let _ = TILE_WIDTH;
 }
+
+/// Deterministic regression for the real POSIX crash-consistency bug discovered by DST seed 4:
+/// Writer 1 dies via `SIGKILL` (`ProcessKill`) immediately after renaming a new entry bundle into
+/// `public/tile/entries/` and BEFORE `sync_dir` makes that rename durable. Writer 2 opens the
+/// store (seeing the volatile entry bundle in page cache), rolls forward, and signs the new
+/// checkpoint. A subsequent `PowerLoss` then drops all unsynced inodes/dentries.
+///
+/// Without re-writing/syncing uncommitted entry bundles and syncing the ancestor dir chain during
+/// `roll_forward_from_entries`, `PowerLoss` would drop the entry bundle and roll the disk back
+/// behind the already-signed checkpoint.
+#[test]
+fn regression_sigkill_after_entry_rename_then_roll_forward_then_power_loss() {
+    let base_disk = SimDisk::new(404);
+    let signer = RealHybridSigner::from_seed(ED_KEY_NAME, PQ_KEY_NAME, 404);
+    let vkeys = signer.required_vkeys().to_vec();
+    let base_history = SignerHistory::new();
+    let init = make_entries(0, 5);
+    let acked: Vec<(u64, Vec<u8>)> = init
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i as u64, e.clone()))
+        .collect();
+
+    {
+        let rec = RecordingSigner::new(signer.clone(), base_history.clone());
+        let mut store = LogStore::open(
+            base_disk.clone(),
+            Sha256Oracle,
+            RealSignatureOracle,
+            rec,
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            1_700_000_000,
+        )
+        .expect("open initial store");
+        store.append_batch(&init, 1_700_000_001).expect("commit 5");
+    }
+    let snap = base_disk.snapshot();
+    let batch = make_entries(5, 10); // 5 -> 15 (writes public/tile/entries/000.p/15)
+    let unacked: Vec<(u64, Vec<u8>)> = batch
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (5 + i as u64, e.clone()))
+        .collect();
+
+    // 1. Dry-run to locate the exact `Rename` syscall publishing `000.p/15`.
+    let dry_disk = SimDisk::from_snapshot(&snap);
+    {
+        let rec = RecordingSigner::new(signer.clone(), base_history.fork_independent());
+        let mut store = LogStore::open(
+            dry_disk.clone(),
+            Sha256Oracle,
+            RealSignatureOracle,
+            rec,
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            1_700_000_002,
+        )
+        .expect("open dry");
+        dry_disk.set_record_syscalls(true);
+        store
+            .append_batch(&batch, 1_700_000_003)
+            .expect("dry append");
+    }
+    let rename_op_idx = dry_disk
+        .syscall_log()
+        .iter()
+        .position(|ev| ev.op == SyscallOp::Rename && ev.path.contains("/tile/entries/000.p/15"))
+        .expect("expected rename publishing entry bundle 000.p/15");
+
+    // 2. Writer 1 dies via `SIGKILL` immediately after the rename (before `sync_dir`).
+    let disk = SimDisk::from_snapshot(&snap);
+    let history = base_history.fork_independent();
+    {
+        let rec = RecordingSigner::new(signer.clone(), history.clone());
+        let mut store = LogStore::open(
+            disk.clone(),
+            Sha256Oracle,
+            RealSignatureOracle,
+            rec,
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            1_700_000_002,
+        )
+        .expect("open writer 1");
+        disk.arm_crash_after_op(rename_op_idx, CrashMode::ProcessKill);
+        let _ = store.append_batch(&batch, 1_700_000_003);
+        assert!(
+            disk.did_crash(),
+            "expected ProcessKill right after entry rename"
+        );
+    }
+    disk.reboot();
+
+    // 3. Writer 2 opens, sees volatile 000.p/15 in dcache, rolls forward to 15, and signs checkpoint.
+    {
+        let rec = RecordingSigner::new(signer.clone(), history.clone());
+        let store2 = LogStore::open(
+            disk.clone(),
+            Sha256Oracle,
+            RealSignatureOracle,
+            rec,
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            1_700_000_004,
+        )
+        .expect("writer 2 roll-forward open");
+        assert_eq!(store2.tree_size(), 15);
+    }
+
+    // 4. Sudden power loss drops ALL unsynced data/dentries across the disk.
+    disk.crash_now(CrashMode::PowerLoss(UnsyncedDataLossMode::DropToDurable));
+
+    // 5. Writer 3 opens after power loss: entry bundle 000.p/15, hash tiles, and checkpoint
+    //    must all survive durably with zero rollback or equivocation.
+    let rec3 = RecordingSigner::new(signer.clone(), history.clone());
+    let store3 = LogStore::open(
+        disk.clone(),
+        Sha256Oracle,
+        RealSignatureOracle,
+        rec3,
+        ROOT_DIR,
+        ORIGIN.to_vec(),
+        1_700_000_005,
+    )
+    .expect("writer 3 open after power loss");
+    assert_eq!(store3.tree_size(), 15);
+
+    let reader = disk.reader_view();
+    let summary = audit_log_dir(
+        &reader,
+        &Sha256Oracle,
+        &RealSignatureOracle,
+        PUBLIC_DIR,
+        ORIGIN,
+        &vkeys,
+    )
+    .expect("full offline audit after SIGKILL -> roll-forward -> PowerLoss");
+    assert_eq!(summary.tree_size, 15);
+    assert_eq!(summary.root_hash, store3.root_hash());
+
+    let signed_records = history.records();
+    assert_signer_history_oracle(
+        &reader,
+        &Sha256Oracle,
+        &RealSignatureOracle,
+        PUBLIC_DIR,
+        ORIGIN,
+        &vkeys,
+        &signed_records,
+        &acked,
+        &unacked,
+    );
+}
