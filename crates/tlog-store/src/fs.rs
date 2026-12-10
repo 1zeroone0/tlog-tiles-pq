@@ -5,9 +5,12 @@
 //! storage, crash-recovery, and proof code with zero ambient I/O or global state.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 
 /// Errors returned by [`StoreFs`] implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,12 +141,149 @@ pub struct RealDirLock {
     _dir_file: File,
 }
 
-/// Production [`StoreFs`] backed by `std::fs` with zero `unsafe`.
+/// Production [`StoreFs`] backed by a [`cap_std::fs::Dir`] directory capability with zero `unsafe`.
+///
+/// After the single ambient open in [`RealFs::open_existing`] or [`RealFs::open_or_create`],
+/// every filesystem operation executes strictly beneath the root directory descriptor
+/// (`openat2(RESOLVE_BENEATH)` on Linux, component-wise `O_NOFOLLOW` traversal on macOS),
+/// preventing TOCTOU symlink escapes between `staging/` and `public/`.
 ///
 /// Uses `File::try_lock()` (directory fd lock), `File::sync_all()` (`F_FULLFSYNC` on macOS,
 /// `fsync` on Linux), and `std::process::id()`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealFs;
+#[derive(Debug)]
+pub struct RealFs {
+    root_prefix: String,
+    root_dir: Dir,
+}
+
+impl RealFs {
+    /// Opens an existing directory as a confined OS directory capability (`openat` root).
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, FsError> {
+        let root_path = root.as_ref();
+        let root_str = root_path
+            .to_str()
+            .ok_or_else(|| FsError::InvalidPath("non-UTF-8 root path".to_string()))?;
+        if root_str.is_empty() {
+            return Err(FsError::InvalidPath("empty root path".to_string()));
+        }
+        let root_prefix = trim_trailing_slashes(root_str).to_string();
+        let root_dir = Dir::open_ambient_dir(root_path, cap_std::ambient_authority())
+            .map_err(|e| map_io_err(&root_prefix, e))?;
+        Ok(Self {
+            root_prefix,
+            root_dir,
+        })
+    }
+
+    /// Creates `root` (and any missing ancestor directories) if needed, `fsync`s the parent
+    /// directory of the first newly created directory and every newly created directory, and
+    /// opens `root` as a confined OS directory capability (`openat` root).
+    pub fn open_or_create(root: impl AsRef<Path>) -> Result<Self, FsError> {
+        let root_path = root.as_ref();
+        let root_str = root_path
+            .to_str()
+            .ok_or_else(|| FsError::InvalidPath("non-UTF-8 root path".to_string()))?;
+        if root_str.is_empty() {
+            return Err(FsError::InvalidPath("empty root path".to_string()));
+        }
+        let root_prefix = trim_trailing_slashes(root_str).to_string();
+
+        // Track any missing suffix so we can fsync the existing parent of the first newly
+        // created directory as well as every newly created directory up through `root`.
+        let mut missing_dirs: Vec<PathBuf> = Vec::new();
+        let mut cur = PathBuf::from(&root_prefix);
+        while !cur
+            .try_exists()
+            .map_err(|e| map_io_err(&cur.to_string_lossy(), e))?
+        {
+            missing_dirs.push(cur.clone());
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p.to_path_buf(),
+                _ => break,
+            }
+        }
+
+        if !missing_dirs.is_empty() {
+            fs::create_dir_all(&root_prefix).map_err(|e| map_io_err(&root_prefix, e))?;
+            // Sync newly created directories deepest-first, then the existing parent directory.
+            for dir in &missing_dirs {
+                let d_str = dir.to_string_lossy();
+                let f = File::open(dir).map_err(|e| map_io_err(&d_str, e))?;
+                f.sync_all().map_err(|e| map_io_err(&d_str, e))?;
+            }
+            if let Some(first_created) = missing_dirs.last() {
+                if let Some(existing_parent) = first_created.parent() {
+                    if !existing_parent.as_os_str().is_empty() {
+                        let p_str = existing_parent.to_string_lossy();
+                        let f = File::open(existing_parent).map_err(|e| map_io_err(&p_str, e))?;
+                        f.sync_all().map_err(|e| map_io_err(&p_str, e))?;
+                    }
+                }
+            }
+        }
+
+        let root_dir = Dir::open_ambient_dir(&root_prefix, cap_std::ambient_authority())
+            .map_err(|e| map_io_err(&root_prefix, e))?;
+        Ok(Self {
+            root_prefix,
+            root_dir,
+        })
+    }
+
+    /// Returns the normalized root path prefix bound to this directory capability.
+    #[must_use]
+    pub fn root_path(&self) -> &str {
+        &self.root_prefix
+    }
+
+    /// Converts an incoming `StoreFs` path into a strictly relative path beneath `self.root_dir`.
+    fn rel_path<'a>(&self, path: &'a str) -> Result<&'a str, FsError> {
+        if path.is_empty() {
+            return Err(FsError::InvalidPath("empty path".to_string()));
+        }
+        let norm = trim_trailing_slashes(path);
+        if norm == self.root_prefix {
+            return Ok(".");
+        }
+        let rest = if self.root_prefix == "/" {
+            norm.strip_prefix('/')
+        } else {
+            norm.strip_prefix(&self.root_prefix)
+                .and_then(|s| s.strip_prefix('/'))
+        }
+        .ok_or_else(|| {
+            FsError::PermissionDenied(format!(
+                "path '{path}' escapes confined root capability '{}'",
+                self.root_prefix
+            ))
+        })?;
+        if rest.is_empty() {
+            return Ok(".");
+        }
+        for comp in rest.split('/') {
+            if comp.is_empty() || comp == "." || comp == ".." {
+                return Err(FsError::InvalidPath(format!(
+                    "disallowed path component in '{path}'"
+                )));
+            }
+        }
+        Ok(rest)
+    }
+
+    fn open_dir_as_file(&self, rel: &str, label: &str) -> Result<File, FsError> {
+        let dir = if rel == "." {
+            self.root_dir
+                .try_clone()
+                .map_err(|e| map_io_err(label, e))?
+        } else {
+            self.root_dir
+                .open_dir(rel)
+                .map_err(|e| map_io_err(label, e))?
+        };
+        let fd: OwnedFd = dir.into();
+        Ok(File::from(fd))
+    }
+}
 
 fn map_io_err(path: &str, err: io::Error) -> FsError {
     match err.kind() {
@@ -157,11 +297,8 @@ impl StoreFs for RealFs {
     type DirLock = RealDirLock;
 
     fn lock_dir_exclusive(&mut self, dir: &str) -> Result<Self::DirLock, FsError> {
-        if dir.is_empty() {
-            return Err(FsError::InvalidPath("empty directory path".to_string()));
-        }
-        fs::create_dir_all(dir).map_err(|e| map_io_err(dir, e))?;
-        let file = File::open(dir).map_err(|e| map_io_err(dir, e))?;
+        let rel = self.rel_path(dir)?;
+        let file = self.open_dir_as_file(rel, dir)?;
         match file.try_lock() {
             Ok(()) => Ok(RealDirLock { _dir_file: file }),
             Err(TryLockError::WouldBlock) => Err(FsError::AlreadyLocked(dir.to_string())),
@@ -174,24 +311,24 @@ impl StoreFs for RealFs {
     }
 
     fn exists(&self, path: &str) -> Result<bool, FsError> {
-        if path.is_empty() {
-            return Err(FsError::InvalidPath("empty path".to_string()));
-        }
-        Path::new(path)
-            .try_exists()
+        let rel = self.rel_path(path)?;
+        self.root_dir
+            .try_exists(rel)
             .map_err(|e| map_io_err(path, e))
     }
 
     fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
-        fs::read(path).map_err(|e| map_io_err(path, e))
+        let rel = self.rel_path(path)?;
+        self.root_dir.read(rel).map_err(|e| map_io_err(path, e))
     }
 
     fn write_file_and_sync(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
+        let rel = self.rel_path(path)?;
+        let mut opts = CapOpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut file = self
+            .root_dir
+            .open_with(rel, &opts)
             .map_err(|e| map_io_err(path, e))?;
         file.write_all(data).map_err(|e| map_io_err(path, e))?;
         // Never retry on EIO (Linux page-cache dirty-bit clearing).
@@ -215,6 +352,8 @@ impl StoreFs for RealFs {
                 "rel_dir must be relative: '{rel_dir}'"
             )));
         }
+        // Verify `root` itself lies inside our confined capability.
+        let _ = self.rel_path(root)?;
 
         let mut cur = trim_trailing_slashes(root).to_string();
         let mut to_sync: Vec<String> = Vec::new();
@@ -227,11 +366,13 @@ impl StoreFs for RealFs {
             }
             let parent = cur.clone();
             let next = join_path(&cur, comp);
-            let next_exists = Path::new(&next)
-                .try_exists()
+            let next_rel = self.rel_path(&next)?;
+            let next_exists = self
+                .root_dir
+                .try_exists(next_rel)
                 .map_err(|e| map_io_err(&next, e))?;
             if !next_exists {
-                match fs::create_dir(&next) {
+                match self.root_dir.create_dir(next_rel) {
                     Ok(()) => {
                         if !to_sync.iter().any(|d| d == &parent) {
                             to_sync.push(parent);
@@ -252,21 +393,34 @@ impl StoreFs for RealFs {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
-        fs::rename(from, to).map_err(|e| map_io_err(to, e))
+        let from_rel = self.rel_path(from)?;
+        let to_rel = self.rel_path(to)?;
+        self.root_dir
+            .rename(from_rel, &self.root_dir, to_rel)
+            .map_err(|e| map_io_err(to, e))
     }
 
     fn remove_file(&mut self, path: &str) -> Result<(), FsError> {
-        fs::remove_file(path).map_err(|e| map_io_err(path, e))
+        let rel = self.rel_path(path)?;
+        self.root_dir
+            .remove_file(rel)
+            .map_err(|e| map_io_err(path, e))
     }
 
     fn sync_dir(&mut self, dir: &str) -> Result<(), FsError> {
-        let file = File::open(dir).map_err(|e| map_io_err(dir, e))?;
+        let rel = self.rel_path(dir)?;
+        let file = self.open_dir_as_file(rel, dir)?;
         file.sync_all().map_err(|e| map_io_err(dir, e))
     }
 
     fn list_dir(&self, dir: &str) -> Result<Vec<String>, FsError> {
+        let rel = self.rel_path(dir)?;
         let mut names = Vec::new();
-        for entry in fs::read_dir(dir).map_err(|e| map_io_err(dir, e))? {
+        for entry in self
+            .root_dir
+            .read_dir(rel)
+            .map_err(|e| map_io_err(dir, e))?
+        {
             let entry = entry.map_err(|e| map_io_err(dir, e))?;
             let name = entry.file_name().into_string().map_err(|_| {
                 FsError::InvalidPath(format!("non-UTF-8 directory entry in '{dir}'"))

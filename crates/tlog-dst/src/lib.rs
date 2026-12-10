@@ -938,7 +938,7 @@ pub fn check_signer_history_oracle<F: StoreFs, H: HashOracle, V: SignatureOracle
     unacked_entries: &[(u64, Vec<u8>)],
 ) -> Result<(), String> {
     // 1. Verify every checkpoint ever signed and detect equal-size equivocation via witness_advance.
-    let mut by_size: BTreeMap<u64, VerifiedCheckpoint> = BTreeMap::new();
+    let mut by_size: BTreeMap<u64, VerifiedCheckpoint<H, V>> = BTreeMap::new();
     for (idx, rec) in history.iter().enumerate() {
         let vc = VerifiedTlogCore::verify_checkpoint_note(
             hasher,
@@ -961,7 +961,8 @@ pub fn check_signer_history_oracle<F: StoreFs, H: HashOracle, V: SignatureOracle
         if let Some(existing) = by_size.get(&vc.tree_size()) {
             if existing.root_hash() != vc.root_hash() {
                 // Confirm VerifiedTlogCore::witness_advance reports RootMismatchAtEqualSize!
-                let mut w = VerifiedTlogCore::witness_init(hasher, origin);
+                let mut w =
+                    VerifiedTlogCore::witness_init(hasher, verifier, origin, required_vkeys);
                 VerifiedTlogCore::witness_advance(hasher, &mut w, existing, &[])
                     .map_err(|e| format!("witness_advance(existing) unexpected err: {e:?}"))?;
                 let eq_err = VerifiedTlogCore::witness_advance(hasher, &mut w, &vc, &[]);
@@ -1028,14 +1029,14 @@ pub fn check_signer_history_oracle<F: StoreFs, H: HashOracle, V: SignatureOracle
     }
 
     // Step VerifiedTlogCore::witness_advance sequentially across EVERY unique signed checkpoint!
-    let mut witness = VerifiedTlogCore::witness_init(hasher, origin);
+    let mut witness = VerifiedTlogCore::witness_init(hasher, verifier, origin, required_vkeys);
     for (&sz, vc) in &by_size {
         if sz > disk_size {
             return Err(format!(
                 "signed checkpoint size={sz} exceeds recovered disk_size={disk_size}"
             ));
         }
-        if witness.last_tree_size == 0 {
+        if witness.last_tree_size() == 0 {
             if sz > 0 && prover.root(sz as usize) != vc.root_hash() {
                 return Err(format!(
                     "signed checkpoint at tree_size={sz} disagrees with durable prefix root"
@@ -1044,25 +1045,25 @@ pub fn check_signer_history_oracle<F: StoreFs, H: HashOracle, V: SignatureOracle
             VerifiedTlogCore::witness_advance(hasher, &mut witness, vc, &[])
                 .map_err(|e| format!("witness_advance(0 -> {sz}) failed: {e:?}"))?;
         } else {
-            let proof = prover.consistency_proof(witness.last_tree_size as usize, sz as usize);
+            let proof = prover.consistency_proof(witness.last_tree_size() as usize, sz as usize);
             VerifiedTlogCore::verify_consistency(
                 hasher,
-                witness.last_tree_size,
+                witness.last_tree_size(),
                 sz,
-                witness.last_root_hash,
+                witness.last_root_hash(),
                 vc.root_hash(),
                 &proof,
             )
             .map_err(|e| {
                 format!(
                     "verify_consistency({} -> {sz}) failed: {e:?}",
-                    witness.last_tree_size
+                    witness.last_tree_size()
                 )
             })?;
             VerifiedTlogCore::witness_advance(hasher, &mut witness, vc, &proof).map_err(|e| {
                 format!(
                     "witness_advance({} -> {sz}) failed: {e:?}",
-                    witness.last_tree_size
+                    witness.last_tree_size()
                 )
             })?;
         }

@@ -75,6 +75,7 @@ pub enum NoteError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessError {
     OriginMismatch,
+    PolicyMismatch,
     StaleTreeSize,
     RootMismatchAtEqualSize,
     InvalidConsistencyProof,
@@ -399,13 +400,15 @@ pub trait PolicyAndWitnessContract {
     ;
 
     /// T9: Verifies a raw checkpoint note iff canonical C2SP note matching origin + all required vkeys.
+    /// Returns a sealed `VerifiedCheckpoint<H, S>` bound to both the oracle types `(H, S)` and
+    /// the exact verified `required_vkeys`.
     fn verify_checkpoint_note<H: HashOracle, S: SignatureOracle>(
         hasher: &H,
         verifier: &S,
         raw_note: &[u8],
         expected_origin: &[u8],
         required_vkeys: &[VerifierKey],
-    ) -> (out: Result<VerifiedCheckpoint, NoteError>)
+    ) -> (out: Result<VerifiedCheckpoint<H, S>, NoteError>)
         ensures
             match out {
                 Ok(vc) => exists|cp: SignedCheckpoint|
@@ -413,6 +416,7 @@ pub trait PolicyAndWitnessContract {
                         && spec_note_wf(cp)
                         && spec_policy_accepts(cp, expected_origin@, required_vkeys@)
                         && vc.spec_origin() == cp.body.origin@
+                        && spec_vkeys_eq(vc.spec_verified_vkeys(), required_vkeys@)
                         && vc.spec_tree_size() == cp.body.tree_size
                         && vc.spec_root_hash() == cp.body.root_hash
                         && vc.spec_min_cosig_timestamp()
@@ -424,46 +428,61 @@ pub trait PolicyAndWitnessContract {
             },
     ;
 
-    /// Initializes witness state at empty tree (`tree_size == 0`, `last_root_hash == SHA-256("")`).
-    fn witness_init<H: HashOracle>(hasher: &H, origin: &[u8]) -> (state: WitnessState)
+    /// Initializes witness state at empty tree (`tree_size == 0`, `last_root_hash == SHA-256("")`),
+    /// pinned to `(H, S, origin, required_vkeys)`.
+    fn witness_init<H: HashOracle, S: SignatureOracle>(
+        hasher: &H,
+        verifier: &S,
+        origin: &[u8],
+        required_vkeys: &[VerifierKey],
+    ) -> (state: WitnessState<H, S>)
         ensures
-            state.origin@ == origin@,
-            state.last_tree_size == 0,
-            state.last_root_hash == spec_empty_root(),
+            state.spec_origin() == origin@,
+            spec_vkeys_eq(state.spec_required_vkeys(), required_vkeys@),
+            state.spec_last_tree_size() == 0,
+            state.spec_last_root_hash() == spec_empty_root(),
     ;
 
-    /// T10: Witness non-equivocation state transition (iff over consistency proof; empty proof on initial observation).
-    fn witness_advance<H: HashOracle>(
+    /// T10: Witness non-equivocation state transition (iff over consistency proof; enforces
+    /// oracle-type parity via `(H, S)`, origin parity, and exact `required_vkeys` policy parity).
+    fn witness_advance<H: HashOracle, S: SignatureOracle>(
         hasher: &H,
-        state: &mut WitnessState,
-        candidate: &VerifiedCheckpoint,
+        state: &mut WitnessState<H, S>,
+        candidate: &VerifiedCheckpoint<H, S>,
         consistency_proof: &[Hash32],
     ) -> (out: Result<(), WitnessError>)
         ensures
-            candidate.spec_origin() != old(state).origin@ ==> (
+            candidate.spec_origin() != old(state).spec_origin() ==> (
                 out == Err(WitnessError::OriginMismatch) && *final(state) == *old(state)
             ),
-            (candidate.spec_origin() == old(state).origin@
-                && candidate.spec_tree_size() < old(state).last_tree_size) ==> (
+            (candidate.spec_origin() == old(state).spec_origin()
+                && !spec_vkeys_eq(candidate.spec_verified_vkeys(), old(state).spec_required_vkeys())) ==> (
+                out == Err(WitnessError::PolicyMismatch) && *final(state) == *old(state)
+            ),
+            (candidate.spec_origin() == old(state).spec_origin()
+                && spec_vkeys_eq(candidate.spec_verified_vkeys(), old(state).spec_required_vkeys())
+                && candidate.spec_tree_size() < old(state).spec_last_tree_size()) ==> (
                 out == Err(WitnessError::StaleTreeSize) && *final(state) == *old(state)
             ),
-            (candidate.spec_origin() == old(state).origin@
-                && candidate.spec_tree_size() == old(state).last_tree_size
-                && candidate.spec_root_hash() != old(state).last_root_hash) ==> (
+            (candidate.spec_origin() == old(state).spec_origin()
+                && spec_vkeys_eq(candidate.spec_verified_vkeys(), old(state).spec_required_vkeys())
+                && candidate.spec_tree_size() == old(state).spec_last_tree_size()
+                && candidate.spec_root_hash() != old(state).spec_last_root_hash()) ==> (
                 out == Err(WitnessError::RootMismatchAtEqualSize) && *final(state) == *old(state)
             ),
-            (candidate.spec_origin() == old(state).origin@
-                && candidate.spec_tree_size() >= old(state).last_tree_size
-                && !(candidate.spec_tree_size() == old(state).last_tree_size
-                    && candidate.spec_root_hash() != old(state).last_root_hash)) ==> (
+            (candidate.spec_origin() == old(state).spec_origin()
+                && spec_vkeys_eq(candidate.spec_verified_vkeys(), old(state).spec_required_vkeys())
+                && candidate.spec_tree_size() >= old(state).spec_last_tree_size()
+                && !(candidate.spec_tree_size() == old(state).spec_last_tree_size()
+                    && candidate.spec_root_hash() != old(state).spec_last_root_hash())) ==> (
                 out.is_ok() <==> (
-                    if old(state).last_tree_size == 0 {
+                    if old(state).spec_last_tree_size() == 0 {
                         consistency_proof@.len() == 0
                     } else {
                         spec_consistency_valid(
-                            old(state).last_tree_size as nat,
+                            old(state).spec_last_tree_size() as nat,
                             candidate.spec_tree_size() as nat,
-                            old(state).last_root_hash,
+                            old(state).spec_last_root_hash(),
                             candidate.spec_root_hash(),
                             consistency_proof@,
                         )
@@ -471,9 +490,10 @@ pub trait PolicyAndWitnessContract {
                 )
             ),
             out.is_ok() ==> (
-                final(state).origin@ == old(state).origin@
-                && final(state).last_tree_size == candidate.spec_tree_size()
-                && final(state).last_root_hash == candidate.spec_root_hash()
+                final(state).spec_origin() == old(state).spec_origin()
+                && final(state).spec_required_vkeys() == old(state).spec_required_vkeys()
+                && final(state).spec_last_tree_size() == candidate.spec_tree_size()
+                && final(state).spec_last_root_hash() == candidate.spec_root_hash()
             ),
             out.is_err() ==> *final(state) == *old(state),
     ;

@@ -3050,7 +3050,7 @@ impl PolicyAndWitnessContract for VerifiedTlogCore {
         raw_note: &[u8],
         expected_origin: &[u8],
         required_vkeys: &[VerifierKey],
-    ) -> (out: Result<VerifiedCheckpoint, NoteError>) {
+    ) -> (out: Result<VerifiedCheckpoint<H, S>, NoteError>) {
         if raw_note.len() > MAX_NOTE_BYTES {
             return Err(NoteError::NoteTooLarge);
         }
@@ -3259,8 +3259,10 @@ impl PolicyAndWitnessContract for VerifiedTlogCore {
 
         let min_ts = compute_min_cosig_ts(&cp, required_vkeys);
         let origin_out = slice_to_vec(cp.body.origin.as_slice());
+        let verified_vkeys_out = clone_vkeys(required_vkeys);
         let vc = VerifiedCheckpoint::new_verified(
             origin_out,
+            verified_vkeys_out,
             cp.body.tree_size,
             cp.body.root_hash,
             min_ts,
@@ -3270,6 +3272,7 @@ impl PolicyAndWitnessContract for VerifiedTlogCore {
                 && spec_note_wf(cp)
                 && spec_policy_accepts(cp, expected_origin@, required_vkeys@)
                 && vc.spec_origin() == cp.body.origin@
+                && spec_vkeys_eq(vc.spec_verified_vkeys(), required_vkeys@)
                 && vc.spec_tree_size() == cp.body.tree_size
                 && vc.spec_root_hash() == cp.body.root_hash
                 && vc.spec_min_cosig_timestamp() == spec_min_cosig_ts(cp, required_vkeys@));
@@ -3277,60 +3280,149 @@ impl PolicyAndWitnessContract for VerifiedTlogCore {
         Ok(vc)
     }
 
-    fn witness_init<H: HashOracle>(hasher: &H, origin: &[u8]) -> (state: WitnessState) {
+    fn witness_init<H: HashOracle, S: SignatureOracle>(
+        hasher: &H,
+        _verifier: &S,
+        origin: &[u8],
+        required_vkeys: &[VerifierKey],
+    ) -> (state: WitnessState<H, S>) {
         let empty: [u8; 0] = [];
         let empty_root = hasher.sha256(&empty);
         proof {
             assert(empty@ =~= Seq::<u8>::empty());
         }
-        WitnessState {
-            origin: slice_to_vec(origin),
-            last_tree_size: 0,
-            last_root_hash: empty_root,
-        }
+        WitnessState::new_state(
+            slice_to_vec(origin),
+            clone_vkeys(required_vkeys),
+            0,
+            empty_root,
+        )
     }
 
-    fn witness_advance<H: HashOracle>(
+    fn witness_advance<H: HashOracle, S: SignatureOracle>(
         hasher: &H,
-        state: &mut WitnessState,
-        candidate: &VerifiedCheckpoint,
+        state: &mut WitnessState<H, S>,
+        candidate: &VerifiedCheckpoint<H, S>,
         consistency_proof: &[Hash32],
     ) -> (out: Result<(), WitnessError>) {
-        if !bytes_eq(candidate.origin(), state.origin.as_slice()) {
+        if !bytes_eq(candidate.origin(), state.origin()) {
             return Err(WitnessError::OriginMismatch);
         }
-        if candidate.tree_size() < state.last_tree_size {
+        if !vkeys_eq(candidate.verified_vkeys(), state.required_vkeys()) {
+            return Err(WitnessError::PolicyMismatch);
+        }
+        if candidate.tree_size() < state.last_tree_size() {
             return Err(WitnessError::StaleTreeSize);
         }
-        if candidate.tree_size() == state.last_tree_size
-            && !hash32_eq(candidate.root_hash(), state.last_root_hash)
+        if candidate.tree_size() == state.last_tree_size()
+            && !hash32_eq(candidate.root_hash(), state.last_root_hash())
         {
             return Err(WitnessError::RootMismatchAtEqualSize);
         }
-        if state.last_tree_size == 0 {
+        if state.last_tree_size() == 0 {
             if !consistency_proof.is_empty() {
                 return Err(WitnessError::InvalidConsistencyProof);
             }
-            state.last_tree_size = candidate.tree_size();
-            state.last_root_hash = candidate.root_hash();
+            state.set_tip(candidate.tree_size(), candidate.root_hash());
             return Ok(());
         }
         match Self::verify_consistency(
             hasher,
-            state.last_tree_size,
+            state.last_tree_size(),
             candidate.tree_size(),
-            state.last_root_hash,
+            state.last_root_hash(),
             candidate.root_hash(),
             consistency_proof,
         ) {
             Ok(()) => {
-                state.last_tree_size = candidate.tree_size();
-                state.last_root_hash = candidate.root_hash();
+                state.set_tip(candidate.tree_size(), candidate.root_hash());
                 Ok(())
             },
             Err(_) => Err(WitnessError::InvalidConsistencyProof),
         }
     }
+}
+
+fn clone_vkey(vk: &VerifierKey) -> (out: VerifierKey)
+    ensures
+        spec_vkey_eq(out, *vk),
+{
+    let key_name = slice_to_vec(vk.key_name.as_slice());
+    let public_key = slice_to_vec(vk.public_key.as_slice());
+    VerifierKey {
+        key_name,
+        key_id: vk.key_id,
+        sig_type: vk.sig_type,
+        public_key,
+    }
+}
+
+fn clone_vkeys(vkeys: &[VerifierKey]) -> (out: Vec<VerifierKey>)
+    ensures
+        spec_vkeys_eq(out@, vkeys@),
+{
+    let mut out: Vec<VerifierKey> = Vec::with_capacity(vkeys.len());
+    let mut i: usize = 0;
+    while i < vkeys.len()
+        invariant
+            0 <= i <= vkeys.len(),
+            out@.len() == i,
+            forall|j: int| 0 <= j < i ==> spec_vkey_eq(out@[j], vkeys@[j]),
+        decreases vkeys.len() - i,
+    {
+        out.push(clone_vkey(&vkeys[i]));
+        i += 1;
+    }
+    out
+}
+
+#[allow(clippy::match_like_matches_macro)]
+fn sig_type_eq(a: SignatureType, b: SignatureType) -> (out: bool)
+    ensures
+        out == (a == b),
+{
+    match (a, b) {
+        (SignatureType::Ed25519, SignatureType::Ed25519) => true,
+        (SignatureType::MlDsa44CheckpointCosig, SignatureType::MlDsa44CheckpointCosig) => true,
+        _ => false,
+    }
+}
+
+fn vkey_eq(a: &VerifierKey, b: &VerifierKey) -> (out: bool)
+    ensures
+        out == spec_vkey_eq(*a, *b),
+{
+    let name_same = bytes_eq(a.key_name.as_slice(), b.key_name.as_slice());
+    let id_same = key_id_eq(a.key_id, b.key_id);
+    let type_same = sig_type_eq(a.sig_type, b.sig_type);
+    let pk_same = bytes_eq(a.public_key.as_slice(), b.public_key.as_slice());
+    name_same && id_same && type_same && pk_same
+}
+
+fn vkeys_eq(a: &[VerifierKey], b: &[VerifierKey]) -> (out: bool)
+    ensures
+        out == spec_vkeys_eq(a@, b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            a.len() == b.len(),
+            0 <= i <= a.len(),
+            forall|j: int| 0 <= j < i ==> spec_vkey_eq(a@[j], b@[j]),
+        decreases a.len() - i,
+    {
+        if !vkey_eq(&a[i], &b[i]) {
+            proof {
+                assert(!spec_vkey_eq(a@[i as int], b@[i as int]));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 } // verus!

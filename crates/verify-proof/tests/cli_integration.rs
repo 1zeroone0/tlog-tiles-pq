@@ -104,7 +104,7 @@ fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
     assert_eq!(vkeys.len(), 2);
 
     let mut store = LogStore::open(
-        RealFs,
+        RealFs::open_or_create(&log_root).expect("open RealFs capability"),
         Sha256Oracle,
         RealSignatureOracle,
         store_signer,

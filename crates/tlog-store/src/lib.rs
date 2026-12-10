@@ -779,7 +779,7 @@ mod tests {
         let vkeys = signer.required_vkeys().to_vec();
 
         let mut store = LogStore::open(
-            RealFs,
+            RealFs::open_or_create(&dir).expect("open RealFs capability"),
             ToyHasher,
             MockVerifier,
             signer,
@@ -791,7 +791,7 @@ mod tests {
 
         // Second concurrent open on the same root must fail with AlreadyLocked.
         let lock_err = LogStore::open(
-            RealFs,
+            RealFs::open_or_create(&dir).expect("open second RealFs capability"),
             ToyHasher,
             MockVerifier,
             MockSigner::new(),
@@ -816,8 +816,9 @@ mod tests {
         let public_dir = store.public_dir().to_string();
         drop(store);
 
+        let audit_fs = RealFs::open_existing(&public_dir).expect("open public RealFs capability");
         let summary = audit_log_dir(
-            &RealFs,
+            &audit_fs,
             &ToyHasher,
             &MockVerifier,
             &public_dir,
@@ -828,6 +829,41 @@ mod tests {
         assert_eq!(summary.tree_size, 3);
         assert_eq!(summary.root_hash, receipt.root_hash);
 
+        // OS-level cap-std confinement test: plant a symlink inside `dir` pointing outside `dir`,
+        // plus attempt a `..` traversal; RealFs MUST reject both!
+        let outside =
+            std::env::temp_dir().join(format!("tlog-store-outside-secret-{}", std::process::id()));
+        std::fs::write(&outside, b"top-secret").expect("write outside file");
+        let symlink_path = dir.join("public/escape-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &symlink_path).expect("create escape symlink");
+
+        let mut confined = RealFs::open_existing(&dir).expect("open confined root");
+        let escape_str = symlink_path.to_string_lossy().into_owned();
+        assert!(
+            confined.read_file(&escape_str).is_err(),
+            "cap-std RealFs must block symlink escape on read"
+        );
+        assert!(
+            confined.write_file_and_sync(&escape_str, b"pwned").is_err(),
+            "cap-std RealFs must block symlink escape on write"
+        );
+        assert!(
+            confined
+                .read_file(&format!(
+                    "{dir_str}/../{}",
+                    outside.file_name().unwrap().to_string_lossy()
+                ))
+                .is_err(),
+            "cap-std RealFs must block '..' traversal"
+        );
+        assert_eq!(
+            std::fs::read(&outside).expect("read outside"),
+            b"top-secret",
+            "outside file must remain untouched"
+        );
+
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

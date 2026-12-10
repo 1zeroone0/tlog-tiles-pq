@@ -8,6 +8,7 @@
 //! Zero axioms: cryptographic soundness is stated by finite-set collision extraction
 //! (`spec_collision_between`), preventing vacuous pigeonhole discharges.
 
+use core::marker::PhantomData;
 use vstd::prelude::*;
 
 verus! {
@@ -122,40 +123,62 @@ pub struct VerifierKey {
     pub public_key: Vec<u8>,
 }
 
-/// Sealed capability token: can only be constructed inside `tlog-core` after policy verification.
-#[verifier::allow(autoderive_clone_without_spec)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedCheckpoint {
+/// Extensional (value-level) equality on `VerifierKey` (ignoring `Vec` capacity).
+pub open spec fn spec_vkey_eq(a: VerifierKey, b: VerifierKey) -> bool {
+    a.key_name@ == b.key_name@
+        && a.key_id == b.key_id
+        && a.sig_type == b.sig_type
+        && a.public_key@ == b.public_key@
+}
+
+/// Extensional (value-level) equality on sequences of `VerifierKey`.
+pub open spec fn spec_vkeys_eq(a: Seq<VerifierKey>, b: Seq<VerifierKey>) -> bool {
+    a.len() == b.len() && forall|i: int| 0 <= i < a.len() ==> spec_vkey_eq(a[i], b[i])
+}
+
+/// Sealed capability token: can only be constructed inside `tlog-core` after policy verification
+/// under the exact `(H, S)` hash and signature oracle types and `verified_vkeys` policy.
+pub struct VerifiedCheckpoint<H, S> {
     origin: Vec<u8>,
+    verified_vkeys: Vec<VerifierKey>,
     tree_size: u64,
     root_hash: Hash32,
     min_cosig_timestamp: Option<u64>,
+    _oracles: PhantomData<(H, S)>,
 }
 
-impl VerifiedCheckpoint {
+impl<H, S> VerifiedCheckpoint<H, S> {
     #[allow(dead_code)]
     pub(crate) fn new_verified(
         origin: Vec<u8>,
+        verified_vkeys: Vec<VerifierKey>,
         tree_size: u64,
         root_hash: Hash32,
         min_cosig_timestamp: Option<u64>,
     ) -> (out: Self)
         ensures
             out.spec_origin() == origin@,
+            out.spec_verified_vkeys() == verified_vkeys@,
             out.spec_tree_size() == tree_size,
             out.spec_root_hash() == root_hash,
             out.spec_min_cosig_timestamp() == min_cosig_timestamp,
     {
         VerifiedCheckpoint {
             origin,
+            verified_vkeys,
             tree_size,
             root_hash,
             min_cosig_timestamp,
+            _oracles: PhantomData,
         }
     }
 
     pub closed spec fn spec_origin(&self) -> Seq<u8> {
         self.origin@
+    }
+
+    pub closed spec fn spec_verified_vkeys(&self) -> Seq<VerifierKey> {
+        self.verified_vkeys@
     }
 
     pub closed spec fn spec_tree_size(&self) -> u64 {
@@ -175,6 +198,13 @@ impl VerifiedCheckpoint {
             out@ == self.spec_origin(),
     {
         self.origin.as_slice()
+    }
+
+    pub fn verified_vkeys(&self) -> (out: &[VerifierKey])
+        ensures
+            out@ == self.spec_verified_vkeys(),
+    {
+        self.verified_vkeys.as_slice()
     }
 
     pub fn tree_size(&self) -> (out: u64)
@@ -199,13 +229,93 @@ impl VerifiedCheckpoint {
     }
 }
 
-/// Monotonic non-equivocation state for one `(witness, log_origin)` pair.
-#[verifier::allow(autoderive_clone_without_spec)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WitnessState {
-    pub origin: Vec<u8>,
-    pub last_tree_size: u64,
-    pub last_root_hash: Hash32,
+/// Sealed monotonic non-equivocation state for one `(witness, log_origin, required_vkeys, H, S)`.
+pub struct WitnessState<H, S> {
+    origin: Vec<u8>,
+    required_vkeys: Vec<VerifierKey>,
+    last_tree_size: u64,
+    last_root_hash: Hash32,
+    _oracles: PhantomData<(H, S)>,
+}
+
+impl<H, S> WitnessState<H, S> {
+    #[allow(dead_code)]
+    pub(crate) fn new_state(
+        origin: Vec<u8>,
+        required_vkeys: Vec<VerifierKey>,
+        last_tree_size: u64,
+        last_root_hash: Hash32,
+    ) -> (out: Self)
+        ensures
+            out.spec_origin() == origin@,
+            out.spec_required_vkeys() == required_vkeys@,
+            out.spec_last_tree_size() == last_tree_size,
+            out.spec_last_root_hash() == last_root_hash,
+    {
+        WitnessState {
+            origin,
+            required_vkeys,
+            last_tree_size,
+            last_root_hash,
+            _oracles: PhantomData,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_tip(&mut self, tree_size: u64, root_hash: Hash32)
+        ensures
+            final(self).spec_origin() == old(self).spec_origin(),
+            final(self).spec_required_vkeys() == old(self).spec_required_vkeys(),
+            final(self).spec_last_tree_size() == tree_size,
+            final(self).spec_last_root_hash() == root_hash,
+    {
+        self.last_tree_size = tree_size;
+        self.last_root_hash = root_hash;
+    }
+
+    pub closed spec fn spec_origin(&self) -> Seq<u8> {
+        self.origin@
+    }
+
+    pub closed spec fn spec_required_vkeys(&self) -> Seq<VerifierKey> {
+        self.required_vkeys@
+    }
+
+    pub closed spec fn spec_last_tree_size(&self) -> u64 {
+        self.last_tree_size
+    }
+
+    pub closed spec fn spec_last_root_hash(&self) -> Hash32 {
+        self.last_root_hash
+    }
+
+    pub fn origin(&self) -> (out: &[u8])
+        ensures
+            out@ == self.spec_origin(),
+    {
+        self.origin.as_slice()
+    }
+
+    pub fn required_vkeys(&self) -> (out: &[VerifierKey])
+        ensures
+            out@ == self.spec_required_vkeys(),
+    {
+        self.required_vkeys.as_slice()
+    }
+
+    pub fn last_tree_size(&self) -> (out: u64)
+        ensures
+            out == self.spec_last_tree_size(),
+    {
+        self.last_tree_size
+    }
+
+    pub fn last_root_hash(&self) -> (out: Hash32)
+        ensures
+            out == self.spec_last_root_hash(),
+    {
+        self.last_root_hash
+    }
 }
 
 /// Compact O(log n) right-edge Merkle frontier (canonical power-of-two subtree peaks, <= 64).
@@ -1178,3 +1288,74 @@ pub open spec fn spec_min_cosig_ts(cp: SignedCheckpoint, vkeys: Seq<VerifierKey>
 }
 
 } // verus!
+
+impl<H, S> core::fmt::Debug for VerifiedCheckpoint<H, S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedCheckpoint")
+            .field("origin", &self.origin)
+            .field("verified_vkeys", &self.verified_vkeys)
+            .field("tree_size", &self.tree_size)
+            .field("root_hash", &self.root_hash)
+            .field("min_cosig_timestamp", &self.min_cosig_timestamp)
+            .finish()
+    }
+}
+
+impl<H, S> Clone for VerifiedCheckpoint<H, S> {
+    fn clone(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            verified_vkeys: self.verified_vkeys.clone(),
+            tree_size: self.tree_size,
+            root_hash: self.root_hash,
+            min_cosig_timestamp: self.min_cosig_timestamp,
+            _oracles: PhantomData,
+        }
+    }
+}
+
+impl<H, S> PartialEq for VerifiedCheckpoint<H, S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self.verified_vkeys == other.verified_vkeys
+            && self.tree_size == other.tree_size
+            && self.root_hash == other.root_hash
+            && self.min_cosig_timestamp == other.min_cosig_timestamp
+    }
+}
+
+impl<H, S> Eq for VerifiedCheckpoint<H, S> {}
+
+impl<H, S> core::fmt::Debug for WitnessState<H, S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WitnessState")
+            .field("origin", &self.origin)
+            .field("required_vkeys", &self.required_vkeys)
+            .field("last_tree_size", &self.last_tree_size)
+            .field("last_root_hash", &self.last_root_hash)
+            .finish()
+    }
+}
+
+impl<H, S> Clone for WitnessState<H, S> {
+    fn clone(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            required_vkeys: self.required_vkeys.clone(),
+            last_tree_size: self.last_tree_size,
+            last_root_hash: self.last_root_hash,
+            _oracles: PhantomData,
+        }
+    }
+}
+
+impl<H, S> PartialEq for WitnessState<H, S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self.required_vkeys == other.required_vkeys
+            && self.last_tree_size == other.last_tree_size
+            && self.last_root_hash == other.last_root_hash
+    }
+}
+
+impl<H, S> Eq for WitnessState<H, S> {}

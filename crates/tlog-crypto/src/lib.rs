@@ -537,7 +537,13 @@ impl HybridCheckpointSigner {
         tree_size: u64,
         root_hash: Hash32,
         timestamp_unix_s: u64,
-    ) -> Result<(Vec<u8>, VerifiedCheckpoint), CryptoError> {
+    ) -> Result<
+        (
+            Vec<u8>,
+            VerifiedCheckpoint<Sha256Oracle, RealSignatureOracle>,
+        ),
+        CryptoError,
+    > {
         if timestamp_unix_s == 0 {
             return Err(CryptoError::Note(NoteError::ZeroCosigTimestamp));
         }

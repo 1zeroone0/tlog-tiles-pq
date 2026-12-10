@@ -23,13 +23,13 @@ use crate::store::{
 
 /// Result returned by [`audit_log_dir`] after end-to-end cryptographic verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditSummary {
+pub struct AuditSummary<H, V> {
     /// Verified tree size from `public/checkpoint`.
     pub tree_size: u64,
     /// Verified Merkle root hash from `public/checkpoint`.
     pub root_hash: Hash32,
-    /// Sealed `VerifiedCheckpoint` token from `tlog-core`.
-    pub verified_checkpoint: VerifiedCheckpoint,
+    /// Sealed `VerifiedCheckpoint<H, V>` token from `tlog-core`.
+    pub verified_checkpoint: VerifiedCheckpoint<H, V>,
     /// Total full + partial entry bundles verified against level-0 hash tiles.
     pub entry_bundles_checked: u64,
     /// Total full + partial hash tiles verified across levels `0..=7`.
@@ -106,7 +106,7 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
     public_dir: &str,
     expected_origin: &[u8],
     required_vkeys: &[VerifierKey],
-) -> Result<AuditSummary, StoreError> {
+) -> Result<AuditSummary<H, V>, StoreError> {
     let cp_path = join_path(public_dir, "checkpoint");
     let cp_bytes = fs.read_file(&cp_path)?;
     let verified = VerifiedTlogCore::verify_checkpoint_note(

@@ -580,7 +580,8 @@ fn exhaustive_crash_65535_to_65536_fast_signer() {
             }
 
             // Verify every signed record in history forms a single consistent prefix chain via witness_advance!
-            let mut witness = VerifiedTlogCore::witness_init(&FastHasher, ORIGIN);
+            let mut witness =
+                VerifiedTlogCore::witness_init(&FastHasher, &FastMockVerifier, ORIGIN, &vkeys);
             let mut by_size = BTreeMap::new();
             for rec in history.records() {
                 let vc = VerifiedTlogCore::verify_checkpoint_note(
@@ -601,7 +602,7 @@ fn exhaustive_crash_65535_to_65536_fast_signer() {
             }
             for (&sz, vc) in &by_size {
                 assert!(sz <= rec_size, "disk rolled back behind signed checkpoint");
-                if witness.last_tree_size == 0 {
+                if witness.last_tree_size() == 0 {
                     VerifiedTlogCore::witness_advance(&FastHasher, &mut witness, vc, &[])
                         .expect("witness initial");
                 } else {
@@ -609,17 +610,17 @@ fn exhaustive_crash_65535_to_65536_fast_signer() {
                         &reader,
                         &FastHasher,
                         PUBLIC_DIR,
-                        witness.last_tree_size,
+                        witness.last_tree_size(),
                         sz,
-                        witness.last_root_hash,
+                        witness.last_root_hash(),
                         vc.root_hash(),
                     )
                     .expect("tile consistency");
                     VerifiedTlogCore::verify_consistency(
                         &FastHasher,
-                        witness.last_tree_size,
+                        witness.last_tree_size(),
                         sz,
-                        witness.last_root_hash,
+                        witness.last_root_hash(),
                         vc.root_hash(),
                         &cons,
                     )
@@ -1399,7 +1400,8 @@ fn fault_class_8_lying_fsync_probe_caught_by_audit_and_witness() {
     // external WitnessState already observed size=2 -> witness catches StaleTreeSize & RootMismatchAtEqualSize!
     {
         let disk = SimDisk::new(30082);
-        let mut witness = VerifiedTlogCore::witness_init(&Sha256Oracle, ORIGIN);
+        let mut witness =
+            VerifiedTlogCore::witness_init(&Sha256Oracle, &FastMockVerifier, ORIGIN, &vkeys);
         {
             let mut store = LogStore::open(
                 disk.clone(),
@@ -1794,7 +1796,8 @@ fn fault_class_11_snapshot_reversion_whole_dir_and_single_file() {
     let disk = SimDisk::new(3011);
     let mock = FastMockSigner::new_hybrid(ED_KEY_NAME, PQ_KEY_NAME, 3011);
     let vkeys = mock.required_vkeys().to_vec();
-    let mut witness = VerifiedTlogCore::witness_init(&Sha256Oracle, ORIGIN);
+    let mut witness =
+        VerifiedTlogCore::witness_init(&Sha256Oracle, &FastMockVerifier, ORIGIN, &vkeys);
 
     // Commit batch 1 (size 5), take whole-dir snapshot & checkpoint snapshot.
     let (cp1, root1) = {
@@ -1982,8 +1985,8 @@ fn fault_class_11_snapshot_reversion_whole_dir_and_single_file() {
 
     // Restore honest snapshot at 10 -> witness still intact at 10!
     disk.restore_snapshot(&snap_at_10);
-    assert_eq!(witness.last_tree_size, 10);
-    assert_eq!(witness.last_root_hash, root2);
+    assert_eq!(witness.last_tree_size(), 10);
+    assert_eq!(witness.last_root_hash(), root2);
 }
 
 #[test]
@@ -2395,19 +2398,22 @@ struct SeedRunOutcome {
     trace_digest: Vec<u64>,
 }
 
-fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
+fn run_randomized_dst_seed_with<S, V>(seed: u64, base_signer: S, verifier: V) -> SeedRunOutcome
+where
+    S: CheckpointSigner + Clone,
+    V: SignatureOracle + Copy + 'static,
+{
     let mut rng = SeededRng::new(seed ^ 0xD570_2560_1234_5678);
     let mut clock = SimClock::new(1_700_000_000 + seed * 1000);
     let disk = SimDisk::new(seed);
     let history = SignerHistory::new();
-    let mock = FastMockSigner::new_ed25519_only(ED_KEY_NAME, seed);
-    let vkeys = mock.required_vkeys().to_vec();
+    let vkeys = base_signer.required_vkeys().to_vec();
 
     let mut store = LogStore::open(
         disk.clone(),
         Sha256Oracle,
-        FastMockVerifier,
-        RecordingSigner::new(mock.clone(), history.clone()),
+        verifier,
+        RecordingSigner::new(base_signer.clone(), history.clone()),
         ROOT_DIR,
         ORIGIN.to_vec(),
         clock.tick(),
@@ -2415,7 +2421,7 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
     .expect("initial open");
 
     let mut committed_entries: Vec<Vec<u8>> = Vec::new();
-    let mut witness = VerifiedTlogCore::witness_init(&Sha256Oracle, ORIGIN);
+    let mut witness = VerifiedTlogCore::witness_init(&Sha256Oracle, &verifier, ORIGIN, &vkeys);
     let mut trace_digest: Vec<u64> = Vec::new();
     let mut entry_seq: u64 = 0;
 
@@ -2476,13 +2482,13 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
         attach_live_concurrent_reader(
             &disk,
             Sha256Oracle,
-            FastMockVerifier,
+            verifier,
             vkeys.clone(),
             false,
             Rc::clone(&obs_checks),
         );
 
-        // Choose fault scenario for this step (covering all fault classes across 256 seeds!).
+        // Choose fault scenario for this step (covering all fault classes across seeds!).
         let action = rng.next_usize(10);
         let mut need_reopen = false;
         let mut pending_unacked: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -2494,8 +2500,8 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
                     let second = LogStore::open(
                         disk.clone(),
                         Sha256Oracle,
-                        FastMockVerifier,
-                        RecordingSigner::new(mock.clone(), history.clone()),
+                        verifier,
+                        RecordingSigner::new(base_signer.clone(), history.clone()),
                         ROOT_DIR,
                         ORIGIN.to_vec(),
                         clock.now(),
@@ -2617,8 +2623,8 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
                     let open_err = LogStore::open(
                         bitrot_disk,
                         Sha256Oracle,
-                        FastMockVerifier,
-                        RecordingSigner::new(mock.clone(), bitrot_hist.clone()),
+                        verifier,
+                        RecordingSigner::new(base_signer.clone(), bitrot_hist.clone()),
                         ROOT_DIR,
                         ORIGIN.to_vec(),
                         clock.now(),
@@ -2652,8 +2658,8 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
                 let _ = LogStore::open(
                     disk.clone(),
                     Sha256Oracle,
-                    FastMockVerifier,
-                    RecordingSigner::new(mock.clone(), history.clone()),
+                    verifier,
+                    RecordingSigner::new(base_signer.clone(), history.clone()),
                     ROOT_DIR,
                     ORIGIN.to_vec(),
                     clock.tick().max(1),
@@ -2664,8 +2670,8 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
             store = LogStore::open(
                 disk.clone(),
                 Sha256Oracle,
-                FastMockVerifier,
-                RecordingSigner::new(mock.clone(), history.clone()),
+                verifier,
+                RecordingSigner::new(base_signer.clone(), history.clone()),
                 ROOT_DIR,
                 ORIGIN.to_vec(),
                 clock.tick().max(1),
@@ -2681,7 +2687,7 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
             if let Err(msg) = check_signer_history_oracle(
                 &disk.reader_view(),
                 &Sha256Oracle,
-                &FastMockVerifier,
+                &verifier,
                 PUBLIC_DIR,
                 ORIGIN,
                 &vkeys,
@@ -2716,13 +2722,13 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
         if let Some(cp_bytes) = store.checkpoint_bytes() {
             let vc = VerifiedTlogCore::verify_checkpoint_note(
                 &Sha256Oracle,
-                &FastMockVerifier,
+                &verifier,
                 cp_bytes,
                 ORIGIN,
                 &vkeys,
             )
             .expect("verify latest checkpoint");
-            if witness.last_tree_size == 0 {
+            if witness.last_tree_size() == 0 {
                 VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &vc, &[])
                     .expect("witness init advance");
             } else {
@@ -2730,9 +2736,9 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
                     &disk.reader_view(),
                     &Sha256Oracle,
                     PUBLIC_DIR,
-                    witness.last_tree_size,
+                    witness.last_tree_size(),
                     vc.tree_size(),
-                    witness.last_root_hash,
+                    witness.last_root_hash(),
                     vc.root_hash(),
                 )
                 .expect("tile consistency for witness");
@@ -2751,7 +2757,7 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
         let summary = audit_log_dir(
             &disk.reader_view(),
             &Sha256Oracle,
-            &FastMockVerifier,
+            &verifier,
             PUBLIC_DIR,
             ORIGIN,
             &vkeys,
@@ -2769,7 +2775,7 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
     assert_signer_history_oracle(
         &disk.reader_view(),
         &Sha256Oracle,
-        &FastMockVerifier,
+        &verifier,
         PUBLIC_DIR,
         ORIGIN,
         &vkeys,
@@ -2787,12 +2793,26 @@ fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
     }
 }
 
+fn run_randomized_dst_seed(seed: u64) -> SeedRunOutcome {
+    let mock = FastMockSigner::new_ed25519_only(ED_KEY_NAME, seed);
+    run_randomized_dst_seed_with(seed, mock, FastMockVerifier)
+}
+
+fn run_randomized_dst_seed_real_pq(seed: u64) -> SeedRunOutcome {
+    let signer = RealHybridSigner::from_seed(ED_KEY_NAME, PQ_KEY_NAME, seed);
+    run_randomized_dst_seed_with(seed, signer, RealSignatureOracle)
+}
+
 #[test]
 fn randomized_256_seeds_all_fault_classes_and_determinism() {
+    let total_seeds: u64 = std::env::var("TLOG_DST_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     let mut replay_baselines: Vec<(u64, SeedRunOutcome)> = Vec::new();
-    let replay_seeds = [0u64, 7, 42, 127, 255];
+    let replay_seeds = [0u64, 7, 42, 127, total_seeds.saturating_sub(1)];
 
-    for seed in 0..256u64 {
+    for seed in 0..total_seeds {
         let outcome = run_randomized_dst_seed(seed);
         if replay_seeds.contains(&seed) {
             replay_baselines.push((seed, outcome));
@@ -2805,6 +2825,32 @@ fn randomized_256_seeds_all_fault_classes_and_determinism() {
         assert_eq!(
             replayed, expected,
             "seed {seed} replay was NOT byte-identical!"
+        );
+    }
+}
+
+#[test]
+fn randomized_32_seeds_real_mldsa44_hybrid_all_fault_classes() {
+    let total_seeds: u64 = std::env::var("TLOG_DST_PQ_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let mut replay_baselines: Vec<(u64, SeedRunOutcome)> = Vec::new();
+    let replay_seeds = [0u64, 15, total_seeds.saturating_sub(1)];
+
+    for seed in 0..total_seeds {
+        let outcome = run_randomized_dst_seed_real_pq(seed);
+        if replay_seeds.contains(&seed) {
+            replay_baselines.push((seed, outcome));
+        }
+    }
+
+    // Byte-identical PQ seed replay determinism check!
+    for (seed, expected) in replay_baselines {
+        let replayed = run_randomized_dst_seed_real_pq(seed);
+        assert_eq!(
+            replayed, expected,
+            "real PQ seed {seed} replay was NOT byte-identical!"
         );
     }
 }

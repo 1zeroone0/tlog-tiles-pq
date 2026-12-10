@@ -529,7 +529,7 @@ fn make_verified_checkpoint(
     tree_size: u64,
     root_hash: Hash32,
     vk: &VerifierKey,
-) -> VerifiedCheckpoint {
+) -> VerifiedCheckpoint<TestSha256, MockSigOracle> {
     let body = build_checkpoint_body(origin, tree_size, root_hash, &[]);
     let sig_line = match vk.sig_type {
         SignatureType::Ed25519 => sign_ed25519_line(vk, &body),
@@ -562,10 +562,17 @@ fn sha256_oracle_and_witness_init_empty_tree_root() {
     assert_eq!(TestSha256.sha256(b""), Hash32(expected_empty));
     assert_eq!(TestSha256.sha256(b"abc"), Hash32(expected_abc));
 
-    let state = VerifiedTlogCore::witness_init(&TestSha256, b"example.com/log");
-    assert_eq!(state.origin, b"example.com/log");
-    assert_eq!(state.last_tree_size, 0);
-    assert_eq!(state.last_root_hash, Hash32(expected_empty));
+    let vk = make_ed25519_vkey(b"example.com/log", 1);
+    let state = VerifiedTlogCore::witness_init(
+        &TestSha256,
+        &MockSigOracle,
+        b"example.com/log",
+        std::slice::from_ref(&vk),
+    );
+    assert_eq!(state.origin(), b"example.com/log");
+    assert_eq!(state.required_vkeys(), std::slice::from_ref(&vk));
+    assert_eq!(state.last_tree_size(), 0);
+    assert_eq!(state.last_root_hash(), Hash32(expected_empty));
 }
 
 #[test]
@@ -2078,7 +2085,12 @@ fn witness_init_and_initial_advance_boundaries() {
     let leaves = make_test_leaves(5);
     let root5 = ref_mth(&leaves);
 
-    let mut state = VerifiedTlogCore::witness_init(&TestSha256, origin);
+    let mut state = VerifiedTlogCore::witness_init(
+        &TestSha256,
+        &MockSigOracle,
+        origin,
+        std::slice::from_ref(&vk),
+    );
     let initial_snapshot = state.clone();
 
     // 1. Equivocating root at size 0 (root != SHA-256("")) -> RootMismatchAtEqualSize, state unchanged.
@@ -2111,9 +2123,9 @@ fn witness_init_and_initial_advance_boundaries() {
 
     // 5. Initial advance 0 -> 5 with empty proof -> Ok, state advances to (5, root5).
     assert!(VerifiedTlogCore::witness_advance(&TestSha256, &mut state, &cp5, &[]).is_ok());
-    assert_eq!(state.origin, origin);
-    assert_eq!(state.last_tree_size, 5);
-    assert_eq!(state.last_root_hash, root5);
+    assert_eq!(state.origin(), origin);
+    assert_eq!(state.last_tree_size(), 5);
+    assert_eq!(state.last_root_hash(), root5);
 }
 
 #[test]
@@ -2121,25 +2133,31 @@ fn witness_advance_monotonicity_equivocation_and_consistency_enforcement() {
     let origin = b"example.com/witness-monotone";
     let other_origin = b"example.com/other-log";
     let vk = make_ed25519_vkey(origin, 61);
+    let wrong_policy_vk = make_ed25519_vkey(origin, 63);
     let other_vk = make_ed25519_vkey(other_origin, 62);
 
     let all_leaves = make_test_leaves(257);
-    let mut state = VerifiedTlogCore::witness_init(&TestSha256, origin);
+    let mut state = VerifiedTlogCore::witness_init(
+        &TestSha256,
+        &MockSigOracle,
+        origin,
+        std::slice::from_ref(&vk),
+    );
 
     // Initial observation at size 3.
     let root3 = ref_mth(&all_leaves[..3]);
     let cp3 = make_verified_checkpoint(origin, 3, root3, &vk);
     assert!(VerifiedTlogCore::witness_advance(&TestSha256, &mut state, &cp3, &[]).is_ok());
-    assert_eq!(state.last_tree_size, 3);
-    assert_eq!(state.last_root_hash, root3);
+    assert_eq!(state.last_tree_size(), 3);
+    assert_eq!(state.last_root_hash(), root3);
 
     // Advance 3 -> 7 with honest consistency proof.
     let root7 = ref_mth(&all_leaves[..7]);
     let cp7 = make_verified_checkpoint(origin, 7, root7, &vk);
     let proof_3_7 = ref_cons_proof(&all_leaves[..7], 3);
     assert!(VerifiedTlogCore::witness_advance(&TestSha256, &mut state, &cp7, &proof_3_7).is_ok());
-    assert_eq!(state.last_tree_size, 7);
-    assert_eq!(state.last_root_hash, root7);
+    assert_eq!(state.last_tree_size(), 7);
+    assert_eq!(state.last_root_hash(), root7);
 
     let snap7 = state.clone();
 
@@ -2149,6 +2167,15 @@ fn witness_advance_monotonicity_equivocation_and_consistency_enforcement() {
     assert_eq!(
         VerifiedTlogCore::witness_advance(&TestSha256, &mut state, &cp_other, &[]),
         Err(WitnessError::OriginMismatch)
+    );
+    assert_eq!(state, snap7);
+
+    // 1b. PolicyMismatch (same origin, different verified keyset) -> Err(WitnessError::PolicyMismatch).
+    let cp_wrong_policy =
+        make_verified_checkpoint(origin, 10, ref_mth(&all_leaves[..10]), &wrong_policy_vk);
+    assert_eq!(
+        VerifiedTlogCore::witness_advance(&TestSha256, &mut state, &cp_wrong_policy, &[]),
+        Err(WitnessError::PolicyMismatch)
     );
     assert_eq!(state, snap7);
 
@@ -2192,6 +2219,6 @@ fn witness_advance_monotonicity_equivocation_and_consistency_enforcement() {
     assert!(
         VerifiedTlogCore::witness_advance(&TestSha256, &mut state, &cp257, &proof_7_257).is_ok()
     );
-    assert_eq!(state.last_tree_size, 257);
-    assert_eq!(state.last_root_hash, root257);
+    assert_eq!(state.last_tree_size(), 257);
+    assert_eq!(state.last_root_hash(), root257);
 }

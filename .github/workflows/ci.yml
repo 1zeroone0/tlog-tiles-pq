@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-go-interop:
+    name: Rust checks, DST, and Go torchwood interop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Go (from interop/torchwood-gen/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: interop/torchwood-gen/go.mod
+          cache-dependency-path: interop/torchwood-gen/go.sum
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run contract pins, escape-hatch scan, fmt, clippy, and stock workspace tests
+        run: ./scripts/check.sh --stock-only
+
+      - name: Run live Rust -> Go filippo.io/torchwood v0.11.0 interop test
+        run: cargo test -p tlog-crypto -- --ignored
+
+  verus-proofs:
+    name: Verus formal verification + non-vacuity sentinel
+    runs-on: ubuntu-latest
+    env:
+      VERUS_RELEASE: "0.2026.10.18.7d82994"
+      VERUS_ZIP_SHA256: "e9af03732d4bdd32b93a8fcf471706739c24c1473fa5086618d96c47237845dd"
+      VERUS_TOOLCHAIN: "1.99.1-x86_64-unknown-linux-gnu"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Verus-pinned Rust toolchain
+        run: rustup toolchain install "${VERUS_TOOLCHAIN}" --no-self-update
+
+      - name: Cache pinned Verus release
+        id: verus-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/verus-release
+          key: verus-${{ env.VERUS_RELEASE }}-x86-linux
+
+      - name: Download and verify pinned Verus release
+        if: steps.verus-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/verus-release
+          ZIP="$RUNNER_TEMP/verus.zip"
+          curl -fsSL -o "$ZIP" \
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_RELEASE}/verus-${VERUS_RELEASE}-x86-linux.zip"
+          echo "${VERUS_ZIP_SHA256}  $ZIP" | sha256sum -c -
+          unzip -q "$ZIP" -d ~/verus-release
+
+      - name: Cache Cargo registry for Verus
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: verus-${{ env.VERUS_TOOLCHAIN }}
+
+      - name: Run Verus verification and exact-line non-vacuity sentinel
+        run: |
+          CARGO_VERUS="$(find ~/verus-release -name cargo-verus -type f | head -n 1)"
+          if [[ -z "$CARGO_VERUS" ]]; then
+            echo "ERROR: cargo-verus binary not found in ~/verus-release" >&2
+            exit 1
+          fi
+          chmod +x "$(dirname "$CARGO_VERUS")"/*
+          VERUS_BIN="$(dirname "$CARGO_VERUS")" \
+          VERUS_TOOLCHAIN="${VERUS_TOOLCHAIN}" \
+            ./scripts/check.sh --verus-only

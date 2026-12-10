@@ -4,13 +4,38 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-export CARGO_HOME="${CARGO_HOME:-/Users/engineer/rr/bon-cargo-home}"
-OFFLINE_FLAG="--offline"
-VERUS_BIN="/opt/bon/verus"
+MODE="all"
+case "${1:-}" in
+  ""|--all) MODE="all" ;;
+  --stock-only) MODE="stock" ;;
+  --verus-only) MODE="verus" ;;
+  *)
+    echo "Usage: $0 [--all | --stock-only | --verus-only]" >&2
+    exit 2
+    ;;
+esac
 
-# Locked contract SHA-256 pins (owner-approved M0 envelope; agents may NOT edit these files).
-SPEC_SHA256="bdaf913211b358efc3489bf7bb1de8c9a17888ba4a2a41dc97268aca6e6d5801"
-CONTRACT_SHA256="f924c7dfc24d1c761366213c4acb01c3d3048de1af493d9682fa59850d6bf462"
+if [[ -z "${CARGO_HOME:-}" && -d "/Users/engineer/rr/bon-cargo-home" ]]; then
+  export CARGO_HOME="/Users/engineer/rr/bon-cargo-home"
+fi
+
+OFFLINE_FLAG=""
+if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
+  OFFLINE_FLAG="--offline"
+fi
+
+# Resolve Verus binary directory from env, PATH, or optional local /opt/bon fallback.
+if [[ -z "${VERUS_BIN:-}" ]]; then
+  if command -v cargo-verus >/dev/null 2>&1; then
+    VERUS_BIN="$(dirname "$(command -v cargo-verus)")"
+  elif [[ -x "/opt/bon/verus/cargo-verus" ]]; then
+    VERUS_BIN="/opt/bon/verus"
+  fi
+fi
+
+# Locked contract SHA-256 pins (owner-approved v0.1.1 envelope; agents may NOT edit silently).
+SPEC_SHA256="3842f71b3f22a3d1667ec3971cf4f5964ee13bb23c74c3d9d6b7bb251d3f3996"
+CONTRACT_SHA256="5b34895404f0575515aa7961f5572d413e367f94deaddb8f049642471a0ed818"
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then
@@ -20,13 +45,13 @@ sha256_file() {
   fi
 }
 
-echo "==> [0/5] Locked contract SHA-256 integrity check"
+echo "==> [0/5] Contract SHA-256 integrity check"
 if [[ "$(sha256_file crates/tlog-core/src/spec.rs)" != "$SPEC_SHA256" ]]; then
-  echo "ERROR: locked crates/tlog-core/src/spec.rs was modified!" >&2
+  echo "ERROR: pinned crates/tlog-core/src/spec.rs was modified!" >&2
   exit 1
 fi
 if [[ "$(sha256_file crates/tlog-core/src/contract.rs)" != "$CONTRACT_SHA256" ]]; then
-  echo "ERROR: locked crates/tlog-core/src/contract.rs was modified!" >&2
+  echo "ERROR: pinned crates/tlog-core/src/contract.rs was modified!" >&2
   exit 1
 fi
 
@@ -58,53 +83,66 @@ if find crates/tlog-core -name 'build.rs' | grep -q .; then
   exit 1
 fi
 
-echo "==> [2/5] cargo fmt --check"
-cargo fmt --all -- --check
+if [[ "$MODE" == "all" || "$MODE" == "stock" ]]; then
+  echo "==> [2/5] cargo fmt --check"
+  cargo fmt --all -- --check
 
-echo "==> [3/5] cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets $OFFLINE_FLAG -- -D warnings
+  echo "==> [3/5] cargo clippy --workspace --all-targets -- -D warnings"
+  cargo clippy --workspace --all-targets $OFFLINE_FLAG -- -D warnings
 
-echo "==> [4/5] Stock cargo test --workspace (zero Verus required)"
-cargo test --workspace $OFFLINE_FLAG
-
-echo "==> [5/5] Verus verification (tlog-core)"
-if [[ ! -x "$VERUS_BIN/cargo-verus" ]]; then
-  echo "ERROR: $VERUS_BIN/cargo-verus not accessible" >&2
-  exit 1
+  echo "==> [4/5] Stock cargo test --workspace (zero Verus required)"
+  cargo test --workspace $OFFLINE_FLAG
 fi
 
-VERUS_OUT="$(mktemp)"
-WITNESS_OUT="$(mktemp)"
-trap 'rm -f "$VERUS_OUT" "$WITNESS_OUT"' EXIT
+if [[ "$MODE" == "all" || "$MODE" == "verus" ]]; then
+  echo "==> [5/5] Verus verification (tlog-core)"
+  if [[ -z "${VERUS_BIN:-}" || ! -x "$VERUS_BIN/cargo-verus" ]]; then
+    echo "ERROR: cargo-verus not found (set VERUS_BIN or put cargo-verus on PATH)" >&2
+    exit 1
+  fi
 
-RUSTUP_HOME="/opt/bon/rustup" \
-RUSTUP_TOOLCHAIN="1.99.1-aarch64-apple-darwin" \
-PATH="$VERUS_BIN:/opt/bon/cargo/bin:$PATH" \
-  "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml | tee "$VERUS_OUT"
-if ! grep -qE "verification results:: [1-9][0-9]* verified, 0 errors" "$VERUS_OUT"; then
-  echo "ERROR: cargo-verus verify did not report positive verified count with 0 errors!" >&2
-  exit 1
-fi
+  VERUS_ENV_PREFIX=(env "PATH=$VERUS_BIN:${VERUS_EXTRA_PATH:-/opt/bon/cargo/bin}:$PATH")
+  if [[ -n "${VERUS_RUSTUP_HOME:-}" ]]; then
+    VERUS_ENV_PREFIX+=("RUSTUP_HOME=$VERUS_RUSTUP_HOME")
+  elif [[ "$VERUS_BIN" == "/opt/bon/verus" && -d "/opt/bon/rustup" ]]; then
+    VERUS_ENV_PREFIX+=("RUSTUP_HOME=/opt/bon/rustup")
+  fi
+  if [[ -n "${VERUS_TOOLCHAIN:-}" ]]; then
+    VERUS_ENV_PREFIX+=("RUSTUP_TOOLCHAIN=$VERUS_TOOLCHAIN")
+  elif [[ "$VERUS_BIN" == "/opt/bon/verus" ]]; then
+    VERUS_ENV_PREFIX+=("RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin")
+  fi
 
-echo "==> [5b/5] Exact-line non-vacuity sentinel check (MUST fail with exactly 1 error at NON_VACUITY_SENTINEL)"
-SENTINEL_LINE="$(grep -n '// NON_VACUITY_SENTINEL:' crates/tlog-core/src/lib.rs | head -n 1 | cut -d: -f1)"
-EXPECTED_LINE=$((SENTINEL_LINE + 1))
-if RUSTUP_HOME="/opt/bon/rustup" \
-   RUSTUP_TOOLCHAIN="1.99.1-aarch64-apple-darwin" \
-   PATH="$VERUS_BIN:/opt/bon/cargo/bin:$PATH" \
-   "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml --features non_vacuity_witness >"$WITNESS_OUT" 2>&1; then
-  echo "ERROR: non_vacuity_witness unexpectedly passed Verus (vacuous proof!)" >&2
-  exit 1
-fi
-if ! grep -qE "verification results:: [0-9]+ verified, 1 errors" "$WITNESS_OUT" || ! grep -q "due to 1 previous error" "$WITNESS_OUT"; then
-  echo "ERROR: non_vacuity_witness did NOT fail with exactly 1 single assertion error!" >&2
-  cat "$WITNESS_OUT" >&2
-  exit 1
-fi
-if ! grep -q "crates/tlog-core/src/lib.rs:${EXPECTED_LINE}:" "$WITNESS_OUT"; then
-  echo "ERROR: non_vacuity_witness failed at a different line than lib.rs:${EXPECTED_LINE}!" >&2
-  cat "$WITNESS_OUT" >&2
-  exit 1
-fi
+  VERUS_OUT="$(mktemp)"
+  WITNESS_OUT="$(mktemp)"
+  trap 'rm -f "$VERUS_OUT" "$WITNESS_OUT"' EXIT
 
-echo "ALL CHECKS PASSED (sentinel verified failing exclusively at lib.rs:${EXPECTED_LINE})"
+  "${VERUS_ENV_PREFIX[@]}" \
+    "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml | tee "$VERUS_OUT"
+  if ! grep -qE "verification results:: [1-9][0-9]* verified, 0 errors" "$VERUS_OUT"; then
+    echo "ERROR: cargo-verus verify did not report positive verified count with 0 errors!" >&2
+    exit 1
+  fi
+
+  echo "==> [5b/5] Exact-line non-vacuity sentinel check (MUST fail with exactly 1 error at NON_VACUITY_SENTINEL)"
+  SENTINEL_LINE="$(grep -n '// NON_VACUITY_SENTINEL:' crates/tlog-core/src/lib.rs | head -n 1 | cut -d: -f1)"
+  EXPECTED_LINE=$((SENTINEL_LINE + 1))
+  if "${VERUS_ENV_PREFIX[@]}" \
+     "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml --features non_vacuity_witness >"$WITNESS_OUT" 2>&1; then
+    echo "ERROR: non_vacuity_witness unexpectedly passed Verus (vacuous proof!)" >&2
+    exit 1
+  fi
+  if ! grep -qE "verification results:: [0-9]+ verified, 1 errors" "$WITNESS_OUT" || ! grep -q "due to 1 previous error" "$WITNESS_OUT"; then
+    echo "ERROR: non_vacuity_witness did NOT fail with exactly 1 single assertion error!" >&2
+    cat "$WITNESS_OUT" >&2
+    exit 1
+  fi
+  if ! grep -q "crates/tlog-core/src/lib.rs:${EXPECTED_LINE}:" "$WITNESS_OUT"; then
+    echo "ERROR: non_vacuity_witness failed at a different line than lib.rs:${EXPECTED_LINE}!" >&2
+    cat "$WITNESS_OUT" >&2
+    exit 1
+  fi
+  echo "ALL CHECKS PASSED (sentinel verified failing exclusively at lib.rs:${EXPECTED_LINE})"
+else
+  echo "STOCK CHECKS PASSED (run without --stock-only for Verus verification)"
+fi

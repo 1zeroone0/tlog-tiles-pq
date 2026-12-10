@@ -479,8 +479,10 @@ fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
         .map_err(|e| CliError::Verify(format!("failed to hash entry: {e:?}")))?;
 
     let tiles_dir = resolve_tiles_dir(&args.tiles)?;
+    let fs = RealFs::open_existing(&tiles_dir)
+        .map_err(|e| CliError::Verify(format!("failed to open tiles dir '{tiles_dir}': {e}")))?;
     let proof = build_inclusion_proof_from_tiles(
-        &RealFs,
+        &fs,
         &Sha256Oracle,
         &tiles_dir,
         verified.tree_size(),
@@ -530,7 +532,12 @@ fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::Verify(format!("new checkpoint verification failed: {e:?}")))?;
 
-    let mut witness = VerifiedTlogCore::witness_init(&Sha256Oracle, args.origin.as_bytes());
+    let mut witness = VerifiedTlogCore::witness_init(
+        &Sha256Oracle,
+        &RealSignatureOracle,
+        args.origin.as_bytes(),
+        &vkeys,
+    );
     VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &old_cp, &[])
         .map_err(|e| CliError::Verify(format!("witness rejected old checkpoint: {e:?}")))?;
 
@@ -538,8 +545,11 @@ fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
     let new_size = new_cp.tree_size();
     let proof = if old_size > 0 && old_size < new_size {
         let tiles_dir = resolve_tiles_dir(&args.tiles)?;
+        let fs = RealFs::open_existing(&tiles_dir).map_err(|e| {
+            CliError::Verify(format!("failed to open tiles dir '{tiles_dir}': {e}"))
+        })?;
         build_consistency_proof_from_tiles(
-            &RealFs,
+            &fs,
             &Sha256Oracle,
             &tiles_dir,
             old_size,
@@ -567,8 +577,10 @@ fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
 fn cmd_audit_dir(args: &AuditDirArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
     let public_dir = resolve_public_dir(&args.log_dir)?;
+    let fs = RealFs::open_existing(&public_dir)
+        .map_err(|e| CliError::Verify(format!("failed to open public dir '{public_dir}': {e}")))?;
     let summary = audit_log_dir(
-        &RealFs,
+        &fs,
         &Sha256Oracle,
         &RealSignatureOracle,
         &public_dir,
