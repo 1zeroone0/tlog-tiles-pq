@@ -7,7 +7,6 @@
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
@@ -271,17 +270,10 @@ impl RealFs {
     }
 
     fn open_dir_as_file(&self, rel: &str, label: &str) -> Result<File, FsError> {
-        let dir = if rel == "." {
-            self.root_dir
-                .try_clone()
-                .map_err(|e| map_io_err(label, e))?
-        } else {
-            self.root_dir
-                .open_dir(rel)
-                .map_err(|e| map_io_err(label, e))?
-        };
-        let fd: OwnedFd = dir.into();
-        Ok(File::from(fd))
+        // Use `Dir::open` (O_RDONLY via openat2/O_NOFOLLOW) rather than `open_dir`, because
+        // `cap_std::fs::Dir` uses `O_PATH` on Linux where `flock`/`fsync` return `EBADF`.
+        let cap_file = self.root_dir.open(rel).map_err(|e| map_io_err(label, e))?;
+        Ok(cap_file.into_std())
     }
 }
 
