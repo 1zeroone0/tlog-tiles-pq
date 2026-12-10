@@ -1,5 +1,6 @@
 # State Board (`tlog-tiles-pq`)
 
-- **Workspace:** `/Users/engineer/rr/tlog-tiles-pq` (`main`, uncommitted locked contract envelope)
-- **Oracle (`./scripts/check.sh`):** **PASS** — hardened escape-hatch scan, `cargo fmt`, `clippy -D warnings` (`clippy.toml`), stock `cargo test`, Verus **64 verified, 0 errors (0.65s)**, exact 1-error sentinel failing exclusively at `lib.rs:72` (covering `size=3` inclusion/consistency, `size=7` frontier, `s=256` tile boundary, and entry bundle).
-- **Next Gate:** Owner resolves 4 quick policy choices (all currently set to Fable's defaults), then we commit the locked envelope on `main` and unleash implementation + blind tests + foils inside the envelope.
+- **Workspace:** `/Users/engineer/rr/tlog-tiles-pq` (`main`)
+- **M0 (Locked Envelope):** Committed (`5c034ed`), SHA-256 pinned in `scripts/check.sh`.
+- **M1a (`merkle.rs` + `tile_bundle.rs`):** **DONE** — **162 verified, 0 errors (1.8s)**, 12 unit tests, 43/44 non-equivalent mutation foils killed by Verus, sentinel verified failing exclusively at `lib.rs:95`.
+- **M1b (`policy_witness.rs`):** In progress — implementing & proving `PolicyAndWitnessContract` (canonical Base64, UTF-8 + Go `unicode.IsSpace`, `vkey`, `CosignedSubtree`, `verify_checkpoint_note`, `witness_init`, `witness_advance`).

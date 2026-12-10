@@ -8,7 +8,30 @@
 //! Implementation modules live beside these locked files and may not alter them.
 
 pub mod contract;
+pub mod merkle;
 pub mod spec;
+pub mod tile_bundle;
+
+use vstd::prelude::*;
+
+verus! {
+
+/// The Verus-verified implementation of the locked `tlog-core` contracts.
+///
+/// Zero-sized and stateless: every operation is an associated function that takes its
+/// capabilities (hashing, signature verification) explicitly.
+pub struct VerifiedTlogCore;
+
+} // verus!
+
+/// Compile-time proof that [`VerifiedTlogCore`] implements every locked contract it claims.
+const _: fn() = || {
+    fn implements_locked_contracts<
+        T: contract::MerkleContract + contract::TileAndBundleContract,
+    >() {
+    }
+    implements_locked_contracts::<VerifiedTlogCore>();
+};
 
 #[cfg(feature = "non_vacuity_witness")]
 mod non_vacuity {
