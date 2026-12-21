@@ -15,21 +15,16 @@ case "${1:-}" in
     ;;
 esac
 
-if [[ -z "${CARGO_HOME:-}" && -d "/Users/engineer/rr/bon-cargo-home" ]]; then
-  export CARGO_HOME="/Users/engineer/rr/bon-cargo-home"
-fi
 
 OFFLINE_FLAG=""
 if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
   OFFLINE_FLAG="--offline"
 fi
 
-# Resolve Verus binary directory from env, PATH, or optional local /opt/bon fallback.
+# Resolve Verus binary directory from env, or PATH.
 if [[ -z "${VERUS_BIN:-}" ]]; then
   if command -v cargo-verus >/dev/null 2>&1; then
     VERUS_BIN="$(dirname "$(command -v cargo-verus)")"
-  elif [[ -x "/opt/bon/verus/cargo-verus" ]]; then
-    VERUS_BIN="/opt/bon/verus"
   fi
 fi
 
@@ -101,15 +96,13 @@ if [[ "$MODE" == "all" || "$MODE" == "verus" ]]; then
     exit 1
   fi
 
-  VERUS_ENV_PREFIX=(env "PATH=$VERUS_BIN:${VERUS_EXTRA_PATH:-/opt/bon/cargo/bin}:$PATH")
+  VERUS_ENV_PREFIX=(env "PATH=$VERUS_BIN:$PATH")
   if [[ -n "${VERUS_RUSTUP_HOME:-}" ]]; then
     VERUS_ENV_PREFIX+=("RUSTUP_HOME=$VERUS_RUSTUP_HOME")
-  elif [[ "$VERUS_BIN" == "/opt/bon/verus" && -d "/opt/bon/rustup" ]]; then
-    VERUS_ENV_PREFIX+=("RUSTUP_HOME=/opt/bon/rustup")
   fi
   if [[ -n "${VERUS_TOOLCHAIN:-}" ]]; then
     VERUS_ENV_PREFIX+=("RUSTUP_TOOLCHAIN=$VERUS_TOOLCHAIN")
-  elif [[ "$VERUS_BIN" == "/opt/bon/verus" ]]; then
+  else
     VERUS_ENV_PREFIX+=("RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin")
   fi
 
