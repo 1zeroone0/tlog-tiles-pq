@@ -14,7 +14,7 @@ use std::{fs, io};
 
 use common::{hash, must_fail, new_witness, open, policy_for};
 use tlog_publish::unix_time;
-use verify_proof::{commitment_entry, leaf_hash, result_entry, verify_result};
+use verify_proof::{hex, verify_result};
 
 const LAB: &str = "lab.example/predictions";
 
@@ -51,9 +51,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     println!("A reader checks the proofs offline. The witness signed for the prediction when the log had");
     println!(
-        "{} entry. The result came later, as entry {}.\n",
-        before.tree_size,
-        after.index + 1
+        "{} entry. The result came later, at index {}.\n",
+        before.tree_size, after.index
     );
 
     println!("Now the lab wants to look better. It still has its secret key.\n");
@@ -83,22 +82,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         open(&backup, &policy, &mut witness),
     );
 
-    // The log takes any entry in any order. The order is what gives this one away.
+    // This one works. The new entries are in the right order, and that is all that a proof shows.
     let late = hash(LATE_PREDICTION);
-    let late_result = result_entry(result, leaf_hash(&commitment_entry(late))?);
     let mut log = open(&log_dir, &policy, &mut witness)?;
-    let late_result_proof = log.publish(&late_result, unix_time())?;
     let late_proof = log.commitment(late, unix_time())?;
-    must_fail(
-        &format!("Log \"{LATE_PREDICTION}\" now, and say it came first."),
-        verify_result(&policy, (late, &late_proof), (result, &late_result_proof)),
-    );
+    let again_proof = log.result((late, &late_proof), result, unix_time())?;
+    verify_result(&policy, (late, &late_proof), (result, &again_proof))?;
+    println!("  Log \"{LATE_PREDICTION}\" now, and then the same result again.");
 
-    println!("What a valid proof does not show:");
+    // The entries are plain text in the public part of the log.
+    let entries = fs::read(log_dir.join("public/tile/entries/000.p/4"))?;
+    let entries = String::from_utf8_lossy(&entries);
     println!(
-        "  - That the lab did not know the result earlier. A log orders publishing, not work."
+        "    Accepted. Only the whole log shows that it holds this result {} times, and that a",
+        entries.matches(&hex(result)).count()
     );
-    println!("  - That there was only one prediction. The log has them all, a proof is about one.");
+    println!("    prediction that failed came first.\n");
+
+    println!(
+        "A proof shows the order of two entries. It does not show that the result was new, or"
+    );
+    println!("that there was only one prediction.");
     Ok(())
 }
 

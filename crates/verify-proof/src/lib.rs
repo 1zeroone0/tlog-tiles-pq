@@ -8,17 +8,21 @@
 //!
 //! # What a valid result shows
 //!
-//! When the witnesses signed the tree with the commitment, they had not been shown the result. Every
-//! tree they sign contains the one before, so neither document can have changed since.
+//! The witnesses signed a tree that held the commitment, and not yet this entry for the result. Every
+//! tree they sign contains the one before, so neither entry can have changed since.
 //!
 //! # What it does not show
 //!
-//! - That the result was *produced* after the commitment. A log orders publication, not work. To show
-//!   that, the work must use something that did not exist earlier, such as a random value published
-//!   after the witnesses signed.
+//! - That the result was new. It may have been known for long, and even be in the log already:
+//!   whoever has a result can log a commitment that fits it, and then the same result once more.
 //! - That there were no other commitments. Someone can log a hundred plans and show you the one that
-//!   worked. The log gives them away, since it holds a hundred entries, but the proof files do not.
+//!   worked.
 //! - Anything at all, if the log and every witness you listed lie together.
+//!
+//! The log gives away the first two, since it holds every entry, but a proof is about one. Without
+//! reading the whole log, a reader can insist on a log for each question, and accept only entry 0 as
+//! the commitment. To show that the *work* came later, it must use something that did not exist
+//! earlier, such as a random value published after the witnesses signed.
 //!
 //! An entry holds only a hash. That hides a document nobody can guess, but not a short or
 //! predictable one: anyone can hash their guess and compare.
@@ -77,7 +81,7 @@ impl fmt::Display for VerifyError {
             Self::NotInTree(e) => write!(f, "the document is not in the signed tree: {e:?}"),
             Self::ResultNotLater => write!(
                 f,
-                "the tree that proves the commitment already held the result"
+                "the commitment's proof is about a tree that already held this result, so it does not show which came first. Only a proof from before the result was logged does"
             ),
         }
     }
