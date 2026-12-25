@@ -713,6 +713,144 @@ mod tests {
         assert!(store.is_poisoned());
     }
 
+    // -----------------------------------------------------------------------
+    // What `open` trusts: files that changed while the log was closed
+    // -----------------------------------------------------------------------
+
+    const CHECKPOINT: &str = "/log/public/checkpoint";
+
+    fn open_log(
+        fs: &MemFs,
+        signer: &MockSigner,
+    ) -> Result<LogStore<MemFs, ToyHasher, MockVerifier, MockSigner>, StoreError> {
+        LogStore::open(
+            fs.clone(),
+            ToyHasher,
+            MockVerifier,
+            signer.clone(),
+            "/log",
+            b"test.example/log".to_vec(),
+            1,
+        )
+    }
+
+    /// A closed log holding `batches`, one append each, and its root.
+    fn closed_log(signer: &MockSigner, batches: &[&[&str]]) -> (MemFs, Hash32) {
+        let fs = MemFs::new();
+        let mut store = open_log(&fs, signer).expect("open");
+        for batch in batches {
+            store.append_batch(batch, 1).expect("append");
+        }
+        let root = store.root_hash();
+        (fs, root)
+    }
+
+    fn bundle(entries: &[&str]) -> Vec<u8> {
+        let entries: Vec<Vec<u8>> = entries.iter().map(|e| e.as_bytes().to_vec()).collect();
+        VerifiedTlogCore::encode_entry_bundle(&entries).expect("encode bundle")
+    }
+
+    /// Reopening must fail with a message containing `why`, sign nothing and change nothing.
+    fn assert_refused(fs: &MemFs, why: &str) {
+        let files_before = fs.state.borrow().files.clone();
+        let signer = MockSigner::new();
+        match open_log(fs, &signer).err() {
+            Some(StoreError::Corruption(msg)) => assert!(msg.contains(why), "{msg}"),
+            other => panic!("expected Corruption({why:?}), got {other:?}"),
+        }
+        assert_eq!(signer.call_count(), 0, "must not sign");
+        assert_eq!(fs.state.borrow().files, files_before, "must not write");
+    }
+
+    #[test]
+    fn lost_checkpoint_is_rebuilt_with_the_same_root() {
+        let signer = MockSigner::new();
+        let (fs, root) = closed_log(&signer, &[&["plan"], &["result: FAIL", "notes"]]);
+        fs.delete_file(CHECKPOINT);
+
+        let store = open_log(&fs, &signer).expect("rebuild from entries");
+        assert_eq!((store.tree_size(), store.root_hash()), (3, root));
+    }
+
+    #[test]
+    fn edited_entry_is_not_signed_when_the_checkpoint_is_lost() {
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["plan"], &["result: FAIL", "notes"]]);
+        fs.put_file(
+            "/log/public/tile/entries/000.p/3",
+            bundle(&["plan", "result: PASS", "notes"]),
+        );
+        fs.delete_file(CHECKPOINT);
+        assert_refused(&fs, "does not match the level-0 tile");
+    }
+
+    #[test]
+    fn edited_entry_is_not_signed_when_only_an_older_tile_covers_it() {
+        // A third entry was written, but the crash came before its tile. Then the checkpoint was
+        // lost and entry 0 was edited. The only evidence left is the two-entry tile.
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["result: FAIL", "notes"]]);
+        fs.put_file(
+            "/log/public/tile/entries/000.p/3",
+            bundle(&["result: PASS", "notes", "more"]),
+        );
+        fs.delete_file(CHECKPOINT);
+        assert_refused(&fs, "does not match the level-0 tile");
+    }
+
+    #[test]
+    fn missing_entries_are_not_signed_away_when_the_checkpoint_is_lost() {
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["plan"], &["result: FAIL"]]);
+        fs.delete_file("/log/public/tile/entries/000.p/2");
+        fs.delete_file(CHECKPOINT);
+        assert_refused(&fs, "entries are missing");
+    }
+
+    #[test]
+    fn open_notices_an_edited_committed_entry() {
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["plan", "result: FAIL"]]);
+        fs.put_file(
+            "/log/public/tile/entries/000.p/2",
+            bundle(&["plan", "result: PASS"]),
+        );
+        assert_refused(&fs, "disagrees with level-0 hash tile");
+
+        // Same at an exact multiple of 256, where the last bundle is a full one.
+        let full: Vec<String> = (0..256).map(|i| format!("entry-{i}")).collect();
+        let mut full: Vec<&str> = full.iter().map(String::as_str).collect();
+        let (fs, _) = closed_log(&MockSigner::new(), &[&full]);
+        full[7] = "edited";
+        fs.put_file("/log/public/tile/entries/000", bundle(&full));
+        assert_refused(&fs, "disagrees with level-0 hash tile");
+    }
+
+    #[test]
+    fn published_files_are_never_changed() {
+        // With the checkpoint lost and an upper tile damaged, recovery would rewrite that tile.
+        let entries: Vec<String> = (0..257).map(|i| format!("entry-{i}")).collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let (fs, _) = closed_log(&MockSigner::new(), &[&entries]);
+        fs.put_file("/log/public/tile/1/000.p/1", vec![0; 32]);
+        fs.delete_file(CHECKPOINT);
+        assert_refused(&fs, "refusing to change published file 'tile/1/000.p/1'");
+    }
+
+    #[test]
+    fn finder_metadata_is_ignored_but_other_strays_are_not() {
+        let signer = MockSigner::new();
+        let (fs, _) = closed_log(&signer, &[&["a"]]);
+        let ds_store = "/log/public/tile/entries/000.p/.DS_Store";
+        fs.put_file(ds_store, b"Finder".to_vec());
+
+        // Fill the bundle, which also cleans up its partial files. The store deletes only its own.
+        let mut store = open_log(&fs, &signer).expect("open next to .DS_Store");
+        store.append_batch(&vec!["b"; 255], 1).expect("append");
+        assert!(fs.get_file("/log/public/tile/entries/000.p/1").is_none());
+        assert!(fs.get_file(ds_store).is_some());
+        drop(store);
+
+        fs.put_file("/log/public/tile/entries/001.p/notes.txt", Vec::new());
+        assert_refused(&fs, "unexpected file 'notes.txt'");
+    }
+
     #[test]
     fn open_refuses_an_invalid_origin_before_touching_disk() {
         let too_long = "x".repeat(256);

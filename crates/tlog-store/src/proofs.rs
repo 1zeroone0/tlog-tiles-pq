@@ -253,7 +253,7 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
     })
 }
 
-fn verify_entry_bundle_against_l0_tile<F: StoreFs, H: HashOracle>(
+pub(crate) fn verify_entry_bundle_against_l0_tile<F: StoreFs, H: HashOracle>(
     fs: &F,
     hasher: &H,
     public_dir: &str,

@@ -21,6 +21,7 @@ use tlog_core::VerifiedTlogCore;
 use vstd::prelude::Ghost;
 
 use crate::fs::{join_path, parent_dir, trim_trailing_slashes, FsError, StoreFs};
+use crate::proofs::verify_entry_bundle_against_l0_tile;
 
 /// Errors produced by [`LogStore`], proof builders, and offline auditors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,14 +195,22 @@ pub struct LogStore<F: StoreFs, H: HashOracle, V: SignatureOracle, S: Checkpoint
 }
 
 impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStore<F, H, V, S> {
-    /// Open or initialize a `LogStore` at `root_dir`, performing O(log n) right-edge roll-forward
-    /// recovery if durable entry bundles exist ahead of `public/checkpoint`.
+    /// Open or create the log at `root_dir`, finishing any append that a crash interrupted.
     ///
-    /// Fail-stops immediately if:
-    /// - the exclusive directory lock cannot be acquired,
-    /// - `public/checkpoint` exists and fails signature/format verification (never re-signs over corruption),
-    /// - right-edge tiles fail to reconstruct `checkpoint.root_hash()`, or
-    /// - any durable right-edge entry bundle is corrupt or disagrees with the committed prefix.
+    /// An append writes its entries first, then their hash tiles, then the checkpoint. So entries
+    /// past the checkpoint are an unfinished append, and opening hashes and signs them.
+    ///
+    /// Opening fails, and signs nothing, if:
+    /// - another store holds the directory lock,
+    /// - the checkpoint does not verify, or the tiles do not hash to its root,
+    /// - the bundle holding the last committed entry does not match its level-0 tile,
+    /// - an entry past the checkpoint does not match a tile that already covers it,
+    /// - tiles cover entries that are missing, or
+    /// - it would have to sign with an earlier time than the checkpoint's.
+    ///
+    /// Only the right edge is read, so opening stays fast. [`audit_log_dir`](crate::audit_log_dir)
+    /// checks every entry. Neither can notice that the whole directory was replaced by an older
+    /// copy: only someone who remembers the newer checkpoint, such as a witness, can.
     pub fn open(
         mut fs: F,
         hasher: H,
@@ -277,24 +286,27 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             )));
         }
 
-        // 6. O(log n) right-edge roll-forward scan of durable entry bundles at and past base_size.
-        let recovered_size = scan_right_edge_entries(&fs, &public_dir, base_size)?;
-        if recovered_size < base_size {
-            return Err(StoreError::Corruption(format!(
-                "durable entry bundles only cover {recovered_size} entries, behind checkpoint tree_size={base_size}"
-            )));
+        // 6. The bundle holding the last committed entry must match its level-0 tile.
+        if base_size > 0 {
+            let index = (base_size - 1) / TILE_WIDTH as u64;
+            let width = base_size - index * TILE_WIDTH as u64;
+            verify_entry_bundle_against_l0_tile(
+                &fs,
+                &hasher,
+                &public_dir,
+                index,
+                partial_width(width as usize),
+            )?;
         }
-        if base_size > 0 && base_size.is_multiple_of(TILE_WIDTH as u64) {
-            let last_full_rel = encode_tile_path_str(TilePath::EntryBundle {
-                index: (base_size / (TILE_WIDTH as u64)) - 1,
-                partial_width: None,
-            })?;
-            let last_full_path = join_path(&public_dir, &last_full_rel);
-            if !fs.exists(&last_full_path)? {
-                return Err(StoreError::Corruption(format!(
-                    "missing committed right-edge entry bundle '{last_full_path}'"
-                )));
-            }
+
+        // 7. Find an unfinished append. Tiles are written only once their entries are durable, so
+        //    tiles that cover more than the entries mean that entries were lost.
+        let entries_size = covered_size(&fs, &public_dir, entry_bundle, base_size)?;
+        let hashed_size = covered_size(&fs, &public_dir, leaf_tile, base_size)?;
+        if entries_size < base_size.max(hashed_size) {
+            return Err(StoreError::Corruption(format!(
+                "entries are missing: bundles cover {entries_size}, but the checkpoint covers {base_size} and the level-0 tiles cover {hashed_size}"
+            )));
         }
 
         let mut store = Self {
@@ -316,13 +328,9 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             staging_seq: 0,
         };
 
-        if recovered_size > base_size {
+        if entries_size > base_size {
             store.check_timestamp(recovery_timestamp_unix_s)?;
-            store.roll_forward_from_entries(
-                base_size,
-                recovered_size,
-                recovery_timestamp_unix_s,
-            )?;
+            store.finish_append(hashed_size, entries_size, recovery_timestamp_unix_s)?;
         }
 
         Ok(store)
@@ -508,107 +516,71 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         })
     }
 
-    /// Roll-forward recovery from durable entry bundles covering `base_size..recovered_size`.
-    fn roll_forward_from_entries(
+    /// Finish an interrupted append: check, hash and sign the durable entries past the checkpoint.
+    ///
+    /// Level-0 tiles already cover the first `hashed_size` of the log's `entries_size` entries.
+    fn finish_append(
         &mut self,
-        base_size: u64,
-        recovered_size: u64,
-        recovery_timestamp_unix_s: u64,
+        hashed_size: u64,
+        entries_size: u64,
+        timestamp_unix_s: u64,
     ) -> Result<(), StoreError> {
+        let base_size = self.tree_size();
         let tile_w = TILE_WIDTH as u64;
-        let start_bundle = base_size / tile_w;
-        let base_rem = (base_size % tile_w) as usize;
-        let end_full_bundles = recovered_size / tile_w;
-        let end_rem = (recovered_size % tile_w) as usize;
-
-        let new_count = (recovered_size - base_size) as usize;
-        let mut recovered_leaf_hashes = Vec::with_capacity(new_count);
+        let mut new_leaf_hashes = Vec::new();
         let mut completed_bundles = Vec::new();
 
-        // If base_size splits `start_bundle`, load the authenticated level-0 partial tile so we
-        // verify that the extended durable bundle preserves every already-committed prefix entry.
-        let base_prefix_hashes = if base_rem > 0 {
-            Some(read_hash_tile(
-                &self.fs,
-                &self.public_dir,
-                0,
-                start_bundle,
-                Some(base_rem as u8),
-            )?)
-        } else {
-            None
-        };
-
-        // Decode all full bundles from `start_bundle..end_full_bundles`, rewriting each uncommitted
-        // bundle to a fresh synced file + synced ancestor directory chain so a prior ProcessKill
-        // before sync_dir (or after EIO) can never lose the bundle on a subsequent PowerLoss.
-        for bundle_idx in start_bundle..end_full_bundles {
-            let rel = encode_tile_path_str(TilePath::EntryBundle {
-                index: bundle_idx,
-                partial_width: None,
-            })?;
+        let mut next = base_size;
+        while next < entries_size {
+            let index = next / tile_w;
+            let start = index * tile_w;
+            let width = (entries_size - start).min(tile_w) as usize;
+            let rel = encode_tile_path_str(entry_bundle(index, partial_width(width)))?;
             let raw = self
                 .fs
                 .read_file(&join_path(&self.public_dir, &rel), MAX_BUNDLE_BYTES)?;
-            let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, TILE_WIDTH)?;
-            if bundle_idx == start_bundle && base_rem > 0 {
-                verify_prefix_hashes(
-                    &self.hasher,
-                    &decoded[..base_rem],
-                    base_prefix_hashes.as_deref().unwrap_or(&[]),
-                )?;
-                for entry in &decoded[base_rem..] {
-                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
-                }
-                completed_bundles.push(bundle_idx);
-            } else {
-                for entry in &decoded {
-                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
-                }
+            let mut hashes = Vec::with_capacity(width);
+            for entry in VerifiedTlogCore::decode_entry_bundle(&raw, width)? {
+                hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, &entry)?);
             }
-            self.write_public_object_atomic(&rel, &raw)?;
-        }
 
-        // Decode and durably re-sync the trailing partial bundle at `end_full_bundles` if `end_rem > 0`.
-        if end_rem > 0 {
-            let rel = encode_tile_path_str(TilePath::EntryBundle {
-                index: end_full_bundles,
-                partial_width: Some(end_rem as u8),
-            })?;
-            let raw = self
-                .fs
-                .read_file(&join_path(&self.public_dir, &rel), MAX_BUNDLE_BYTES)?;
-            let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, end_rem)?;
-            if end_full_bundles == start_bundle && base_rem > 0 {
-                verify_prefix_hashes(
-                    &self.hasher,
-                    &decoded[..base_rem],
-                    base_prefix_hashes.as_deref().unwrap_or(&[]),
-                )?;
-                for entry in &decoded[base_rem..] {
-                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
-                }
-            } else {
-                for entry in &decoded {
-                    recovered_leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry)?);
+            // If the checkpoint was lost, tiles are the only record of what it covered. Matching
+            // them is what stops an entry edited since then from being signed as if it were new.
+            let hashed = hashed_size.saturating_sub(start).min(width as u64) as usize;
+            if hashed > 0 {
+                let tile =
+                    read_hash_tile(&self.fs, &self.public_dir, 0, index, partial_width(hashed))?;
+                if hashes[..hashed] != tile {
+                    return Err(StoreError::Corruption(format!(
+                        "entry bundle '{rel}' does not match the level-0 tile that covers it"
+                    )));
                 }
             }
+
+            // Write the same bytes again. A process killed between rename and directory sync leaves
+            // a bundle that is visible now but would vanish if the power failed after signing.
             self.write_public_object_atomic(&rel, &raw)?;
+
+            if width == TILE_WIDTH {
+                completed_bundles.push(index);
+            }
+            new_leaf_hashes.extend_from_slice(&hashes[(next - start) as usize..]);
+            next = start + width as u64;
         }
 
         // Step 2: regenerate and sync all affected right-edge hash tiles (levels 0..=7).
-        let completed_tiles = self.write_hash_tiles(base_size, &recovered_leaf_hashes)?;
+        let completed_tiles = self.write_hash_tiles(base_size, &new_leaf_hashes)?;
 
         // Advance frontier deterministically.
         let (candidate_frontier, candidate_root) =
-            advance_frontier(&self.hasher, &self.frontier, &recovered_leaf_hashes)?;
+            advance_frontier(&self.hasher, &self.frontier, &new_leaf_hashes)?;
 
         // Defense-in-depth: confirm on-disk right-edge tiles reconstruct candidate_root.
         let check_frontier = reconstruct_frontier_from_tiles(
             &self.fs,
             &self.hasher,
             &self.public_dir,
-            recovered_size,
+            entries_size,
         )?;
         if frontier_fold(&self.hasher, &check_frontier) != candidate_root {
             return Err(StoreError::Corruption(
@@ -617,17 +589,14 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         }
 
         // Steps 4–5: sign, self-verify, stage, rename, and sync public/.
-        let cp_bytes = self.sign_and_publish_checkpoint(
-            recovered_size,
-            candidate_root,
-            recovery_timestamp_unix_s,
-        )?;
+        let cp_bytes =
+            self.sign_and_publish_checkpoint(entries_size, candidate_root, timestamp_unix_s)?;
 
         // Step 6: update in-memory state and best-effort GC superseded partials.
         self.frontier = candidate_frontier;
         self.root_hash = candidate_root;
         self.checkpoint_bytes = Some(cp_bytes);
-        self.last_timestamp = recovery_timestamp_unix_s;
+        self.last_timestamp = timestamp_unix_s;
         self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
 
         Ok(())
@@ -827,17 +796,30 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
     /// Stage `data` in `<root>/staging/`, sync it, create missing dirs under `public/`,
     /// atomically rename into `public/<rel_path>`, and sync the entire ancestor directory chain
     /// from the immediate parent up through `public/` (closing ProcessKill -> PowerLoss dcache holes).
+    ///
+    /// C2SP serves tiles and bundles as immutable, so writing different bytes over an existing one
+    /// is refused. Only recovery ever writes a file twice, and it writes the same bytes.
     fn write_public_object_atomic(
         &mut self,
         rel_path: &str,
         data: &[u8],
     ) -> Result<(), StoreError> {
+        let dst_path = join_path(&self.public_dir, rel_path);
+        match self.fs.read_file(&dst_path, MAX_BUNDLE_BYTES) {
+            Ok(existing) if existing != data => {
+                return Err(StoreError::Corruption(format!(
+                    "refusing to change published file '{rel_path}'"
+                )));
+            }
+            Ok(_) | Err(FsError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+
         self.staging_seq = self.staging_seq.wrapping_add(1);
         let tmp_path = join_path(&self.staging_dir, &format!("obj-{}.tmp", self.staging_seq));
 
         self.fs.write_file_and_sync(&tmp_path, data)?;
 
-        let dst_path = join_path(&self.public_dir, rel_path);
         let rel_parent = parent_dir(rel_path).unwrap_or("");
         if !rel_parent.is_empty() {
             let _ = self
@@ -858,39 +840,32 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         completed_bundles: &[u64],
         completed_tiles: &[(u8, u64)],
     ) {
-        for &bundle_idx in completed_bundles {
-            if let Ok(base_rel) = encode_tile_path_str(TilePath::EntryBundle {
-                index: bundle_idx,
-                partial_width: None,
-            }) {
-                self.remove_partial_dir_files(&format!("{base_rel}.p"));
-            }
+        for &index in completed_bundles {
+            self.remove_partials(entry_bundle(index, None));
         }
-        for &(level, tile_idx) in completed_tiles {
-            if let Ok(base_rel) = encode_tile_path_str(TilePath::HashTile {
+        for &(level, index) in completed_tiles {
+            self.remove_partials(TilePath::HashTile {
                 level,
-                index: tile_idx,
+                index,
                 partial_width: None,
-            }) {
-                self.remove_partial_dir_files(&format!("{base_rel}.p"));
-            }
+            });
         }
     }
 
-    fn remove_partial_dir_files(&mut self, partial_dir_rel: &str) {
-        let partial_dir = join_path(&self.public_dir, partial_dir_rel);
-        let Ok(true) = self.fs.exists(&partial_dir) else {
+    fn remove_partials(&mut self, full: TilePath) {
+        let (Ok(rel), Ok(widths)) = (
+            encode_tile_path_str(full),
+            partial_widths(&self.fs, &self.public_dir, full),
+        ) else {
             return;
         };
-        let Ok(names) = self.fs.list_dir(&partial_dir) else {
-            return;
-        };
+        let partial_dir = join_path(&self.public_dir, &format!("{rel}.p"));
         let mut removed_any = false;
-        for name in names {
-            let file_path = join_path(&partial_dir, &name);
-            if self.fs.remove_file(&file_path).is_ok() {
-                removed_any = true;
-            }
+        for width in widths {
+            removed_any |= self
+                .fs
+                .remove_file(&join_path(&partial_dir, &width.to_string()))
+                .is_ok();
         }
         if removed_any {
             let _ = self.fs.sync_dir(&partial_dir);
@@ -946,64 +921,92 @@ fn verify_prefix_hashes<H: HashOracle>(
     Ok(())
 }
 
-fn scan_right_edge_entries<F: StoreFs>(
+/// Path of the entry bundle at `index`.
+fn entry_bundle(index: u64, partial_width: Option<u8>) -> TilePath {
+    TilePath::EntryBundle {
+        index,
+        partial_width,
+    }
+}
+
+/// Path of the level-0 hash tile at `index`, which holds the leaf hashes of the same entries.
+fn leaf_tile(index: u64, partial_width: Option<u8>) -> TilePath {
+    TilePath::HashTile {
+        level: 0,
+        index,
+        partial_width,
+    }
+}
+
+/// C2SP names a full file (256 items) without a width, and a partial one with it.
+fn partial_width(width: usize) -> Option<u8> {
+    debug_assert!((1..=TILE_WIDTH).contains(&width));
+    u8::try_from(width).ok()
+}
+
+/// How many entries the files named by `path` cover, looking from entry `from` onwards: every full
+/// file in a row, then the widest partial file after them.
+fn covered_size<F: StoreFs>(
     fs: &F,
     public_dir: &str,
-    base_size: u64,
+    path: fn(u64, Option<u8>) -> TilePath,
+    from: u64,
 ) -> Result<u64, StoreError> {
-    let mut bundle_idx = base_size / (TILE_WIDTH as u64);
-
-    loop {
-        let rel = encode_tile_path_str(TilePath::EntryBundle {
-            index: bundle_idx,
-            partial_width: None,
-        })?;
-        let full_path = join_path(public_dir, &rel);
-        if fs.exists(&full_path)? {
-            bundle_idx = bundle_idx
-                .checked_add(1)
-                .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
-        } else {
-            break;
-        }
+    let mut index = from / TILE_WIDTH as u64;
+    while fs.exists(&join_path(
+        public_dir,
+        &encode_tile_path_str(path(index, None))?,
+    ))? {
+        index += 1;
     }
+    let widest = partial_widths(fs, public_dir, path(index, None))?
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    index
+        .checked_mul(TILE_WIDTH as u64)
+        .and_then(|n| n.checked_add(u64::from(widest)))
+        .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))
+}
 
-    let base_rel = encode_tile_path_str(TilePath::EntryBundle {
-        index: bundle_idx,
-        partial_width: None,
-    })?;
-    let partial_dir_rel = format!("{base_rel}.p");
-    let partial_dir = join_path(public_dir, &partial_dir_rel);
-
-    let mut max_partial: u8 = 0;
-    if fs.exists(&partial_dir)? {
-        for name in fs.list_dir(&partial_dir)? {
-            let candidate_rel = format!("{partial_dir_rel}/{name}");
-            match VerifiedTlogCore::decode_tile_path(candidate_rel.as_bytes()) {
-                Ok(TilePath::EntryBundle {
-                    index,
-                    partial_width: Some(w),
-                }) if index == bundle_idx => {
-                    if w > max_partial {
-                        max_partial = w;
-                    }
+/// Widths of the partial files `<full>.p/<width>`.
+///
+/// Dotfiles are skipped, because macOS leaves a `.DS_Store` in any folder opened in Finder and no
+/// C2SP name starts with a dot. Any other stray name is an error, since the store never writes one.
+fn partial_widths<F: StoreFs>(
+    fs: &F,
+    public_dir: &str,
+    full: TilePath,
+) -> Result<Vec<u8>, StoreError> {
+    let dir_rel = format!("{}.p", encode_tile_path_str(full)?);
+    let dir = join_path(public_dir, &dir_rel);
+    let mut widths = Vec::new();
+    if !fs.exists(&dir)? {
+        return Ok(widths);
+    }
+    for name in fs.list_dir(&dir)? {
+        if name.starts_with('.') {
+            continue;
+        }
+        match VerifiedTlogCore::decode_tile_path(format!("{dir_rel}/{name}").as_bytes()) {
+            Ok(
+                TilePath::EntryBundle {
+                    partial_width: Some(width),
+                    ..
                 }
-                _ => {
-                    return Err(StoreError::Corruption(format!(
-                        "unexpected non-canonical entry in '{partial_dir}': '{name}'"
-                    )));
-                }
+                | TilePath::HashTile {
+                    partial_width: Some(width),
+                    ..
+                },
+            ) => widths.push(width),
+            _ => {
+                return Err(StoreError::Corruption(format!(
+                    "unexpected file '{name}' in '{dir}'"
+                )));
             }
         }
     }
-
-    let full_entries = bundle_idx
-        .checked_mul(TILE_WIDTH as u64)
-        .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
-    let recovered = full_entries
-        .checked_add(u64::from(max_partial))
-        .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
-    Ok(recovered)
+    Ok(widths)
 }
 
 /// RFC 9162 interior node hash: `SHA-256(0x01 || left || right)`.
