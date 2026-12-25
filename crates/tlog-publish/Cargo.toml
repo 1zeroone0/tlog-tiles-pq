@@ -9,12 +9,10 @@ workspace = true
 
 [dependencies]
 getrandom = "0.3"
+tempfile.workspace = true
 tlog-core.workspace = true
 tlog-crypto.workspace = true
 tlog-store.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 verify-proof = { path = "../verify-proof" }
 zeroize.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

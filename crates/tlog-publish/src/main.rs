@@ -5,11 +5,12 @@
 //! - `1`: Failed. Running the same command again is safe.
 //! - `2`: Invalid CLI arguments or usage error.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use tempfile::Builder;
 use tlog_core::spec::Hash32;
 use tlog_publish::{unix_time, HttpWitness, LogKey, PublishError, Publisher};
 use verify_proof::cli::{self, CliError, Flags};
@@ -48,17 +49,21 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> CliError + '_ {
     move |e| CliError::Failed(format!("'{}': {e}", path.display()))
 }
 
-/// Writes a file that must not exist yet.
-fn write_new(path: &Path, options: &mut OpenOptions, data: &[u8]) -> Result<(), CliError> {
-    options
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .and_then(|mut file| {
-            file.write_all(data)?;
-            file.sync_all()
-        })
-        .map_err(at(path))
+/// Writes a file that must not exist yet. It appears whole or not at all, even if the process is
+/// killed or the power fails.
+fn write_new(path: &Path, temporary: &Builder, data: &[u8]) -> Result<(), CliError> {
+    let folder = match path.parent() {
+        Some(folder) if folder != Path::new("") => folder,
+        _ => Path::new("."),
+    };
+    let write = || {
+        let mut file = temporary.tempfile_in(folder)?;
+        file.write_all(data)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path)?;
+        File::open(folder)?.sync_all()
+    };
+    write().map_err(at(path))
 }
 
 /// A key file is 64 random bytes: the seeds of the Ed25519 key and of the ML-DSA-44 key.
@@ -71,10 +76,8 @@ fn cmd_new_key(args: &[String]) -> Result<(), CliError> {
     let mut seeds = Seeds::default();
     getrandom::fill(seeds.as_flattened_mut()).map_err(failed)?;
     let key = LogKey::from_seeds(origin.as_bytes(), &seeds).map_err(failed)?;
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    write_new(Path::new(path), &mut options, seeds.as_flattened())?;
+    // Temporary files are private, and stay so when they get their name.
+    write_new(Path::new(path), &Builder::new(), seeds.as_flattened())?;
     print!("{}", key.policy_lines());
     Ok(())
 }
@@ -157,7 +160,10 @@ fn publish(
     let now = unix_time();
     let mut publisher = Publisher::open(log_dir, key, policy, witnesses, now).map_err(failed)?;
     let proof = add(&mut publisher, hash, now).map_err(failed)?;
-    write_new(&proof_path, &mut OpenOptions::new(), &proof.to_bytes())?;
+    let mut public = Builder::new();
+    #[cfg(unix)]
+    public.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    write_new(&proof_path, &public, &proof.to_bytes())?;
     println!(
         "OK entry {} of the log. The proof is in '{}'",
         proof.index,

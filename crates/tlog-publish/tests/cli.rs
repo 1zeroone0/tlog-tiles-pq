@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tlog_core::policy_witness::b64_decode;
@@ -17,7 +17,8 @@ use tlog_core::spec::Hash32;
 use tlog_crypto::{format_vkey, MlDsa44Key};
 use tlog_publish::{unix_time, HttpWitness, LocalWitness, Witness, WitnessError};
 use verify_proof::{
-    commitment_entry, hash_document, leaf_hash, result_entry, verify_result, Policy, TlogProof,
+    commitment_entry, hash_document, leaf_hash, proof_path, result_entry, verify_result, Policy,
+    TlogProof,
 };
 
 const ORIGIN: &str = "example.com/lab";
@@ -27,12 +28,12 @@ fn temp_dir() -> TempDir {
     tempfile::tempdir().expect("temp dir")
 }
 
+const TOOL: &str = env!("CARGO_BIN_EXE_tlog-publish");
+
 fn tlog_publish(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tlog-publish"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("run tlog-publish")
+    let mut command = Command::new(TOOL);
+    command.current_dir(dir).args(args);
+    command.output().expect("run tlog-publish")
 }
 
 fn stdout(output: &Output) -> &str {
@@ -96,6 +97,10 @@ fn publish_and_verify(dir: &Path, policy: &Policy) {
     assert_eq!((before.index, before.tree_size), (0, 1));
     assert_eq!((after.index, after.tree_size), (1, 2));
     assert!(started <= before.witnessed_at && before.witnessed_at <= after.witnessed_at);
+
+    // Whoever can read the document can read its proof.
+    let permissions = |name| fs::metadata(dir.join(name)).expect("file").permissions();
+    assert_eq!(permissions("plan.tlog-proof"), permissions("plan"));
 
     // A proof is never replaced, and a document that changed under it is not logged either.
     let first_proof = read("plan.tlog-proof");
@@ -174,17 +179,86 @@ fn witness_key() -> MlDsa44Key {
     MlDsa44Key::from_seed(WITNESS.into(), &[7; 32]).expect("key")
 }
 
-#[test]
-fn publishes_with_a_witness_over_http() {
-    let dir = temp_dir();
+/// A new log, with a [`LocalWitness`] behind a small server.
+fn new_log_with_witness(dir: &Path) -> Policy {
     let (listener, address) = listen();
     let vkey = format_vkey(witness_key().verifier_key());
-    let policy = new_log(dir.path(), &vkey, &format!("http://{address}/w/"));
+    let policy = new_log(dir, &vkey, &format!("http://{address}/w/"));
     let mut witness = LocalWitness::new(witness_key(), policy.origin(), policy.log_keys());
     serve(listener, move |request| {
         add_checkpoint(&mut witness, request)
     });
+    policy
+}
+
+#[test]
+fn publishes_with_a_witness_over_http() {
+    let dir = temp_dir();
+    let policy = new_log_with_witness(dir.path());
     publish_and_verify(dir.path(), &policy);
+}
+
+/// Stops the tool at many moments of a run, and then runs the same command again.
+#[test]
+fn a_killed_command_can_be_run_again() {
+    let dir = temp_dir();
+    let policy = new_log_with_witness(dir.path());
+    let files = ["--policy", "policy", "--key", "key", "--log", "log"];
+    let kills = 40;
+    let mut whole_run = Duration::ZERO;
+    for index in 0..kills + 2 {
+        let name = format!("plan-{index}");
+        let document = dir.path().join(&name);
+        fs::write(&document, &name).expect("write");
+        let args = [&["commitment"], &files[..], &["--commitment", &name]].concat();
+
+        // The first two are left alone. One creates the log, and one shows how long the others take.
+        if index >= 2 {
+            let mut command = Command::new(TOOL);
+            command.current_dir(dir.path()).args(&args);
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            let mut process = command.spawn().expect("start");
+            thread::sleep(whole_run * (index - 2) / kills);
+            process.kill().expect("kill");
+            process.wait().expect("wait");
+        }
+        if !proof_path(&document).exists() {
+            let started = Instant::now();
+            stdout(&tlog_publish(dir.path(), &args));
+            if index == 1 {
+                whole_run = started.elapsed();
+            }
+        }
+
+        // Nothing is lost, and nothing is logged twice.
+        let entry = commitment_entry(hash_document(&document).expect("document"));
+        let proof = TlogProof::read_for(&document).expect("a whole proof");
+        let logged = proof.verify(&policy, &entry).expect("valid");
+        assert_eq!(logged.index, u64::from(index));
+    }
+}
+
+/// A limit on the size of files stops the tool in the middle of writing the proof, which is the
+/// largest file that it writes here.
+#[test]
+fn half_a_proof_is_never_left_behind() {
+    let dir = temp_dir();
+    let policy = new_log_with_witness(dir.path());
+    fs::write(dir.path().join("plan"), "Test 200 people.").expect("write");
+    let files = ["--policy", "policy", "--key", "key", "--log", "log"];
+    let args = [&["commitment"], &files[..], &["--commitment", "plan"]].concat();
+
+    let mut limited = Command::new("bash");
+    limited.args(["-c", r#"ulimit -f 5; exec "$0" "$@""#, TOOL]);
+    let output = limited.current_dir(dir.path()).args(&args).output();
+    assert!(!output.expect("run bash").status.success());
+    assert!(!dir.path().join("plan.tlog-proof").exists());
+
+    stdout(&tlog_publish(dir.path(), &args));
+    let document = dir.path().join("plan");
+    let entry = commitment_entry(hash_document(&document).expect("document"));
+    let proof = TlogProof::read_for(&document).expect("a whole proof");
+    assert_eq!(proof.verify(&policy, &entry).expect("valid").index, 0);
 }
 
 #[test]
