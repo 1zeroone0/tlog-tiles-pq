@@ -10,3 +10,6 @@ workspace = true
 [dependencies]
 cap-std.workspace = true
 tlog-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

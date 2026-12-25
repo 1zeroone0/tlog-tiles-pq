@@ -7,7 +7,7 @@
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 
@@ -180,59 +180,25 @@ impl RealFs {
         })
     }
 
-    /// Creates `root` (and any missing ancestor directories) if needed, `fsync`s the parent
-    /// directory of the first newly created directory and every newly created directory, and
-    /// opens `root` as a confined OS directory capability (`openat` root).
+    /// Opens the directory `root`, creating it first if needed. Its parent must exist.
+    ///
+    /// This syncs the parent every time, not only after creating `root`. An earlier call may have been
+    /// killed in between, and a power failure must not take away a log that has signed something.
     pub fn open_or_create(root: impl AsRef<Path>) -> Result<Self, FsError> {
-        let root_path = root.as_ref();
-        let root_str = root_path
-            .to_str()
-            .ok_or_else(|| FsError::InvalidPath("non-UTF-8 root path".to_string()))?;
-        if root_str.is_empty() {
-            return Err(FsError::InvalidPath("empty root path".to_string()));
+        let root = root.as_ref();
+        let io_err = |path: &Path, e| map_io_err(&path.to_string_lossy(), e);
+        match fs::create_dir(root) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(io_err(root, e)),
+            _ => {}
         }
-        let root_prefix = trim_trailing_slashes(root_str).to_string();
-
-        // Track any missing suffix so we can fsync the existing parent of the first newly
-        // created directory as well as every newly created directory up through `root`.
-        let mut missing_dirs: Vec<PathBuf> = Vec::new();
-        let mut cur = PathBuf::from(&root_prefix);
-        while !cur
-            .try_exists()
-            .map_err(|e| map_io_err(&cur.to_string_lossy(), e))?
-        {
-            missing_dirs.push(cur.clone());
-            match cur.parent() {
-                Some(p) if !p.as_os_str().is_empty() => cur = p.to_path_buf(),
-                _ => break,
-            }
-        }
-
-        if !missing_dirs.is_empty() {
-            fs::create_dir_all(&root_prefix).map_err(|e| map_io_err(&root_prefix, e))?;
-            // Sync newly created directories deepest-first, then the existing parent directory.
-            for dir in &missing_dirs {
-                let d_str = dir.to_string_lossy();
-                let f = File::open(dir).map_err(|e| map_io_err(&d_str, e))?;
-                f.sync_all().map_err(|e| map_io_err(&d_str, e))?;
-            }
-            if let Some(first_created) = missing_dirs.last() {
-                if let Some(existing_parent) = first_created.parent() {
-                    if !existing_parent.as_os_str().is_empty() {
-                        let p_str = existing_parent.to_string_lossy();
-                        let f = File::open(existing_parent).map_err(|e| map_io_err(&p_str, e))?;
-                        f.sync_all().map_err(|e| map_io_err(&p_str, e))?;
-                    }
-                }
-            }
-        }
-
-        let root_dir = Dir::open_ambient_dir(&root_prefix, cap_std::ambient_authority())
-            .map_err(|e| map_io_err(&root_prefix, e))?;
-        Ok(Self {
-            root_prefix,
-            root_dir,
-        })
+        let parent = match root.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| io_err(parent, e))?;
+        Self::open_existing(root)
     }
 
     /// Returns the normalized root path prefix bound to this directory capability.

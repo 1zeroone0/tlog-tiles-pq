@@ -1,7 +1,6 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tlog_core::spec::{Hash32, VerifierKey, MAX_NOTE_BYTES};
 use tlog_crypto::{
@@ -10,34 +9,6 @@ use tlog_crypto::{
 use tlog_store::{CheckpointSigner, LogStore, RealFs, StoreError};
 
 const BIN: &str = env!("CARGO_BIN_EXE_verify-proof");
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "verify-proof-cli-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 struct HybridStoreSigner {
     signer: HybridCheckpointSigner,
@@ -92,7 +63,7 @@ fn stderr_str(out: &Output) -> String {
 
 #[test]
 fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
-    let tmp = TempDir::new("e2e");
+    let tmp = tempfile::tempdir().expect("temp dir");
     let log_root = tmp.path().join("log");
     let log_root_str = log_root.to_str().expect("utf8 log root").to_string();
     let origin = "example.com/verify-proof-e2e";
@@ -390,7 +361,7 @@ fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
 
 #[test]
 fn oversized_checkpoint_is_refused_at_the_size_limit() {
-    let tmp = TempDir::new("oversized");
+    let tmp = tempfile::tempdir().expect("temp dir");
     let path = tmp.path().join("checkpoint");
     let file = fs::File::create(&path).expect("create");
     file.set_len(MAX_NOTE_BYTES as u64 + 1).expect("set_len");
@@ -415,7 +386,7 @@ fn oversized_checkpoint_is_refused_at_the_size_limit() {
 
 #[test]
 fn empty_log_checkpoint_must_carry_the_empty_root() {
-    let tmp = TempDir::new("empty-root");
+    let tmp = tempfile::tempdir().expect("temp dir");
     let origin = "example.com/log";
     let key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), &[0x22; 32]).expect("key");
     let vkey = key.vkey();
@@ -527,7 +498,7 @@ fn flip_one_bit_in_last_signature(note: &str) -> String {
 
 #[test]
 fn torchwood_v0_11_0_golden_checkpoints() {
-    let tmp = TempDir::new("torchwood");
+    let tmp = tempfile::tempdir().expect("temp dir");
     let golden_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../tlog-crypto/tests/golden_torchwood_v0_11_0.json");
     let golden = fs::read_to_string(&golden_path).expect("read golden_torchwood_v0_11_0.json");

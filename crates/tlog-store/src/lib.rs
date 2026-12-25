@@ -1057,10 +1057,9 @@ mod tests {
 
     #[test]
     fn real_fs_refuses_a_file_over_the_callers_limit() {
-        let dir = std::env::temp_dir().join(format!("tlog-store-limit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let fs = RealFs::open_or_create(&dir).expect("open RealFs capability");
-        let path = dir.join("note");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fs = RealFs::open_existing(dir.path()).expect("open RealFs capability");
+        let path = dir.path().join("note");
         let path_str = path.to_str().expect("utf8");
 
         std::fs::write(&path, vec![b'x'; MAX_NOTE_BYTES]).expect("write");
@@ -1075,15 +1074,22 @@ mod tests {
             fs.read_file(path_str, MAX_NOTE_BYTES),
             Err(FsError::TooLarge(_))
         ));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn real_fs_creates_the_log_folder_but_not_its_parents() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mistyped = RealFs::open_or_create(dir.path().join("typo/log"));
+        assert!(matches!(mistyped, Err(FsError::NotFound(_))));
+        for _ in 0..2 {
+            assert!(RealFs::open_or_create(dir.path().join("log")).is_ok());
+        }
     }
 
     #[test]
     fn real_fs_exclusive_lock_and_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("tlog-store-realfs-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let dir = tmp.path().join("log");
         let dir_str = dir.to_string_lossy().into_owned();
         let origin = b"test.example/realfs".to_vec();
         let signer = MockSigner::new();
@@ -1142,8 +1148,7 @@ mod tests {
 
         // OS-level cap-std confinement test: plant a symlink inside `dir` pointing outside `dir`,
         // plus attempt a `..` traversal; RealFs MUST reject both!
-        let outside =
-            std::env::temp_dir().join(format!("tlog-store-outside-secret-{}", std::process::id()));
+        let outside = tmp.path().join("outside-secret");
         std::fs::write(&outside, b"top-secret").expect("write outside file");
         let symlink_path = dir.join("public/escape-link");
         #[cfg(unix)]
@@ -1179,9 +1184,6 @@ mod tests {
             b"top-secret",
             "outside file must remain untouched"
         );
-
-        let _ = std::fs::remove_file(&outside);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

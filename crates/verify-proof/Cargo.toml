@@ -15,3 +15,6 @@ path = "src/main.rs"
 tlog-core.workspace = true
 tlog-crypto.workspace = true
 tlog-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
