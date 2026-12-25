@@ -42,6 +42,14 @@ pub enum StoreError {
     EmptyBatch,
     /// Timestamp must be strictly greater than zero (`> 0`).
     InvalidTimestamp,
+    /// Timestamp is earlier than the last checkpoint's.
+    ///
+    /// A cosignature says "as of this time, this is the largest tree I have seen", so signing a
+    /// larger tree with an earlier time would contradict the previous signature.
+    TimestampWentBack {
+        last: u64,
+        given: u64,
+    },
     /// Origin breaks the C2SP rule: 1 to 255 bytes of UTF-8 with no spaces, `+` or control characters.
     InvalidOrigin,
     /// Checkpoint signer returned an error.
@@ -71,6 +79,10 @@ impl fmt::Display for StoreError {
             ),
             Self::EmptyBatch => write!(f, "cannot append an empty batch"),
             Self::InvalidTimestamp => write!(f, "checkpoint timestamp must be > 0"),
+            Self::TimestampWentBack { last, given } => write!(
+                f,
+                "timestamp {given} is earlier than the last checkpoint's ({last}); check the clock"
+            ),
             Self::InvalidOrigin => write!(f, "invalid C2SP log origin"),
             Self::SignerFailed(msg) => write!(f, "checkpoint signer failed: {msg}"),
             Self::CheckpointMismatch(msg) => write!(f, "signed checkpoint mismatch: {msg}"),
@@ -177,6 +189,7 @@ pub struct LogStore<F: StoreFs, H: HashOracle, V: SignatureOracle, S: Checkpoint
     frontier: Frontier,
     root_hash: Hash32,
     checkpoint_bytes: Option<Vec<u8>>,
+    last_timestamp: u64,
     staging_seq: u64,
 }
 
@@ -235,19 +248,25 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
 
         // 4. Verify existing public/checkpoint (fail-stop on any corruption — NEVER re-sign over it).
         let checkpoint_path = join_path(&public_dir, "checkpoint");
-        let (base_size, base_root, checkpoint_bytes) = if fs.exists(&checkpoint_path)? {
-            let raw_cp = fs.read_file(&checkpoint_path, MAX_NOTE_BYTES)?;
-            let verified = VerifiedTlogCore::verify_checkpoint_note(
-                &hasher,
-                &verifier,
-                &raw_cp,
-                &origin,
-                signer.required_vkeys(),
-            )?;
-            (verified.tree_size(), verified.root_hash(), Some(raw_cp))
-        } else {
-            (0, hasher.sha256(&[]), None)
-        };
+        let (base_size, base_root, last_timestamp, checkpoint_bytes) =
+            if fs.exists(&checkpoint_path)? {
+                let raw_cp = fs.read_file(&checkpoint_path, MAX_NOTE_BYTES)?;
+                let verified = VerifiedTlogCore::verify_checkpoint_note(
+                    &hasher,
+                    &verifier,
+                    &raw_cp,
+                    &origin,
+                    signer.required_vkeys(),
+                )?;
+                (
+                    verified.tree_size(),
+                    verified.root_hash(),
+                    verified.min_cosig_timestamp().unwrap_or(0),
+                    Some(raw_cp),
+                )
+            } else {
+                (0, hasher.sha256(&[]), 0, None)
+            };
 
         // 5. Reconstruct compact O(log n) right-edge frontier at base_size & verify against base_root.
         let base_frontier = reconstruct_frontier_from_tiles(&fs, &hasher, &public_dir, base_size)?;
@@ -293,10 +312,12 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             frontier: base_frontier,
             root_hash: base_root,
             checkpoint_bytes,
+            last_timestamp,
             staging_seq: 0,
         };
 
         if recovered_size > base_size {
+            store.check_timestamp(recovery_timestamp_unix_s)?;
             store.roll_forward_from_entries(
                 base_size,
                 recovered_size,
@@ -330,9 +351,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         if entries.is_empty() {
             return Err(StoreError::EmptyBatch);
         }
-        if timestamp_unix_s == 0 {
-            return Err(StoreError::InvalidTimestamp);
-        }
+        self.check_timestamp(timestamp_unix_s)?;
 
         let old_size = self.frontier.tree_size;
         let new_size = old_size
@@ -359,6 +378,21 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
                 Err(err)
             }
         }
+    }
+
+    /// The store has no clock, so a time far in the future is signed as given and then blocks every
+    /// earlier one. Equal times are fine: two batches can land in the same second.
+    fn check_timestamp(&self, given: u64) -> Result<(), StoreError> {
+        if given == 0 {
+            return Err(StoreError::InvalidTimestamp);
+        }
+        if given < self.last_timestamp {
+            return Err(StoreError::TimestampWentBack {
+                last: self.last_timestamp,
+                given,
+            });
+        }
+        Ok(())
     }
 
     /// Current durably committed tree size.
@@ -404,6 +438,13 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
     /// Latest durably published signed checkpoint note bytes (`None` for an empty fresh log).
     pub fn checkpoint_bytes(&self) -> Option<&[u8]> {
         self.checkpoint_bytes.as_deref()
+    }
+
+    /// Timestamp of the newest checkpoint (0 if none). New checkpoints cannot be earlier.
+    ///
+    /// Only ML-DSA cosignatures carry a time, so an Ed25519-only log starts again from 0 on reopen.
+    pub fn last_timestamp(&self) -> u64 {
+        self.last_timestamp
     }
 
     /// Shared reference to the underlying [`StoreFs`] capability.
@@ -455,6 +496,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         self.frontier = candidate_frontier;
         self.root_hash = candidate_root;
         self.checkpoint_bytes = Some(cp_bytes.clone());
+        self.last_timestamp = timestamp_unix_s;
 
         self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
 
@@ -585,6 +627,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         self.frontier = candidate_frontier;
         self.root_hash = candidate_root;
         self.checkpoint_bytes = Some(cp_bytes);
+        self.last_timestamp = recovery_timestamp_unix_s;
         self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
 
         Ok(())

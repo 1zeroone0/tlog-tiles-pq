@@ -21,7 +21,7 @@ use tlog_core::contract::{
     HashOracle, MerkleContract, NoteError, PolicyAndWitnessContract, SignatureOracle,
     TileAndBundleContract, WitnessError,
 };
-use tlog_core::spec::{Hash32, TilePath, VerifierKey, MAX_NOTE_BYTES, TILE_WIDTH};
+use tlog_core::spec::{Hash32, SignatureType, TilePath, VerifierKey, MAX_NOTE_BYTES, TILE_WIDTH};
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{RealSignatureOracle, Sha256Oracle};
 use tlog_dst::sim_disk::{
@@ -2258,9 +2258,21 @@ fn fault_class_15_sim_clock_zero_backwards_and_far_future() {
 
     clock.rewind(1_699_999_999);
     assert_eq!(clock.now(), 501);
+    let files_before = disk.volatile_files();
+    assert_eq!(
+        store.append_batch(&[b"ts-backwards"], clock.now()),
+        Err(StoreError::TimestampWentBack {
+            last: 1_700_000_500,
+            given: 501
+        })
+    );
+    assert!(!store.is_poisoned(), "a refused clock must not poison");
+    assert_eq!(disk.volatile_files(), files_before, "nothing was written");
+
+    clock.set(1_700_000_500);
     let r2 = store
-        .append_batch(&[b"ts-backwards"], clock.now())
-        .expect("backwards ts");
+        .append_batch(&[b"ts-same-second"], clock.now())
+        .expect("equal ts");
     assert_eq!(r2.end_size, 2);
 
     clock.set(u64::MAX);
@@ -2280,11 +2292,58 @@ fn fault_class_15_sim_clock_zero_backwards_and_far_future() {
         &history.records(),
         &[
             (0, b"ts-normal".to_vec()),
-            (1, b"ts-backwards".to_vec()),
+            (1, b"ts-same-second".to_vec()),
             (2, b"ts-far-future".to_vec()),
         ],
         &[],
     );
+}
+
+#[test]
+fn recovery_refuses_to_sign_with_an_earlier_clock() {
+    let disk = SimDisk::new(3017);
+    let history = SignerHistory::new();
+    let signer = RecordingSigner::new(
+        RealHybridSigner::from_seed(ED_KEY_NAME, PQ_KEY_NAME, 3017),
+        history.clone(),
+    );
+    let open_at = |timestamp| {
+        LogStore::open(
+            disk.clone(),
+            Sha256Oracle,
+            RealSignatureOracle,
+            signer.clone(),
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            timestamp,
+        )
+    };
+
+    // Commit one entry at t=100, then lose the signer after the second entry is durable.
+    let mut store = open_at(100).expect("open");
+    store.append_batch(&[b"a"], 100).expect("commit 1");
+    signer.inject_fault(SignerFault::ReturnError);
+    store.append_batch(&[b"b"], 101).expect_err("signer fails");
+    drop(store);
+    assert_eq!(history.len(), 1);
+
+    // Finishing that append needs a signature, so an earlier clock is refused and signs nothing.
+    assert_eq!(
+        open_at(99).err(),
+        Some(StoreError::TimestampWentBack {
+            last: 100,
+            given: 99
+        })
+    );
+    assert_eq!(history.len(), 1);
+
+    let store = open_at(101).expect("recover once the clock is right");
+    assert_eq!((store.tree_size(), store.last_timestamp()), (2, 101));
+    drop(store);
+
+    // With nothing to finish, nothing is signed, so the clock does not matter.
+    assert_eq!(open_at(1).expect("clean reopen").last_timestamp(), 101);
+    assert_eq!(history.len(), 2);
 }
 
 #[test]
@@ -2478,6 +2537,19 @@ where
             _ => {
                 clock.advance(1 + rng.gen_range_inclusive(0, 10));
             }
+        }
+        if clock.now() < store.last_timestamp() {
+            // Going back is refused before any write. The operator then fixes the clock.
+            let last = store.last_timestamp();
+            assert_eq!(
+                store.append_batch(&batch, clock.now()),
+                Err(StoreError::TimestampWentBack {
+                    last,
+                    given: clock.now()
+                })
+            );
+            assert!(!store.is_poisoned());
+            clock.set(last);
         }
 
         // Attach live concurrent-reader observer on early/sampled steps (lightweight check every step!).
@@ -2786,6 +2858,20 @@ where
         &acked_pairs,
         &[],
     );
+
+    // Across every crash, recovery and clock jump, signed times never go back. An Ed25519-only log
+    // has no time in its checkpoints to compare with after a reopen.
+    if vkeys
+        .iter()
+        .any(|vk| vk.sig_type == SignatureType::MlDsa44CheckpointCosig)
+    {
+        let times: Vec<u64> = history
+            .records()
+            .iter()
+            .map(|r| r.timestamp_unix_s)
+            .collect();
+        assert!(times.is_sorted(), "seed={seed}: {times:?}");
+    }
 
     SeedRunOutcome {
         final_size,
