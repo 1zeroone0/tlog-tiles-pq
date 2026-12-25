@@ -230,8 +230,14 @@ impl<W: Witness> Publisher<W> {
     /// finishes the job.
     pub fn publish(&mut self, entry: &[u8], now: u64) -> Result<TlogProof, PublishError> {
         let old_size = self.store.tree_size();
-        let leaf = leaf_hash(entry)?;
-        let found = find_leaf_in_tiles(self.store.fs(), self.store.public_dir(), old_size, leaf)?;
+        let found = find_leaf_in_tiles(
+            self.store.fs(),
+            &Sha256Oracle,
+            self.store.public_dir(),
+            old_size,
+            self.store.root_hash(),
+            leaf_hash(entry)?,
+        )?;
         let index = match found {
             Some(index) => index,
             None => self.store.append_batch(&[entry], now)?.start_index,

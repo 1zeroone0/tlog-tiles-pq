@@ -512,7 +512,8 @@ mod tests {
         // Every entry can be found again by its leaf hash.
         let find = |entry: String| {
             let leaf = VerifiedTlogCore::leaf_hash(&ToyHasher, entry.as_bytes()).expect("leaf");
-            find_leaf_in_tiles(&fs, store2.public_dir(), 600, leaf).expect("search")
+            let dir = store2.public_dir();
+            find_leaf_in_tiles(&fs, &ToyHasher, dir, 600, final_root, leaf).expect("search")
         };
         for index in [0, 255, 256, 511, 512, 599] {
             assert_eq!(find(format!("entry-{index}")), Some(index));
@@ -537,10 +538,25 @@ mod tests {
 
     #[test]
     fn an_entry_logged_twice_is_found_at_its_first_position() {
-        let (fs, _) = closed_log(&MockSigner::new(), &[&["a", "b"], &["b"]]);
+        let (fs, root) = closed_log(&MockSigner::new(), &[&["a", "b"], &["b"]]);
         let leaf = VerifiedTlogCore::leaf_hash(&ToyHasher, b"b").expect("leaf");
-        let found = find_leaf_in_tiles(&fs, "/log/public", 3, leaf).expect("search");
-        assert_eq!(found, Some(1));
+        let found = find_leaf_in_tiles(&fs, &ToyHasher, "/log/public", 3, root, leaf);
+        assert_eq!(found.expect("search"), Some(1));
+    }
+
+    #[test]
+    fn a_damaged_tile_cannot_hide_an_entry() {
+        let entries: Vec<String> = (0..300).map(|i| format!("entry-{i}")).collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let (fs, root) = closed_log(&MockSigner::new(), &[&entries]);
+        let leaf = VerifiedTlogCore::leaf_hash(&ToyHasher, b"entry-5").expect("leaf");
+        let find = || find_leaf_in_tiles(&fs, &ToyHasher, "/log/public", 300, root, leaf);
+        assert_eq!(find().expect("search"), Some(5));
+
+        // Appending does not read this tile again, because it is full.
+        let tile = "/log/public/tile/0/000";
+        fs.state.borrow_mut().files.get_mut(tile).expect("tile")[5 * 32] ^= 1;
+        assert!(matches!(find(), Err(StoreError::Corruption(_))));
     }
 
     #[test]

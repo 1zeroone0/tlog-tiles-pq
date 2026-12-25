@@ -1,11 +1,11 @@
-//! The publisher with witnesses in this process. `live.rs` uses a real one over HTTP.
+//! The publisher with witnesses in this process. `cli.rs` has them behind HTTP.
 
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
 
 use tempfile::TempDir;
-use tlog_core::contract::{NoteError, ProofError};
+use tlog_core::contract::NoteError;
 use tlog_core::spec::{Hash32, VerifierKey};
 use tlog_crypto::{format_vkey, MlDsa44Key, RealSignatureOracle, Sha256Oracle};
 use tlog_publish::{LocalWitness, LogKey, PublishError, Publisher, Witness, WitnessError};
@@ -122,8 +122,10 @@ fn a_proof_from_a_damaged_tile_is_not_handed_out() {
     hashes[32] ^= 1;
     fs::write(&tile, hashes).expect("write");
     let refused = log.commitment(hash("a"), 1);
-    let mismatch = StoreError::Proof(ProofError::RootMismatch);
-    assert_eq!(refused, Err(mismatch.into()));
+    assert!(
+        matches!(refused, Err(PublishError::Store(StoreError::Corruption(_)))),
+        "{refused:?}"
+    );
 }
 
 /// A witness that can be out of reach.

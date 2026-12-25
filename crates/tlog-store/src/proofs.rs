@@ -105,24 +105,37 @@ pub fn root_from_tiles<F: StoreFs, H: HashOracle>(
     TileReader::new(fs, hasher, public_dir, tree_size).subtree_hash(0, size)
 }
 
-/// Position of the first entry with this leaf hash. Reads level-0 tiles from the start of the log.
-pub fn find_leaf_in_tiles<F: StoreFs>(
+/// Position of the first entry with this leaf hash, or `None` if the log has no such entry.
+///
+/// Reads every level-0 tile. The leaf hashes in them must give `root_hash`, so a damaged tile cannot
+/// hide an entry.
+pub fn find_leaf_in_tiles<F: StoreFs, H: HashOracle>(
     fs: &F,
+    hasher: &H,
     public_dir: &str,
     tree_size: u64,
+    root_hash: Hash32,
     leaf_hash: Hash32,
 ) -> Result<Option<u64>, StoreError> {
-    let mut start = 0;
-    while start < tree_size {
-        let width = (tree_size - start).min(TILE_WIDTH as u64);
-        let index = start / TILE_WIDTH as u64;
-        let tile = read_hash_tile(fs, public_dir, 0, index, u8::try_from(width).ok())?;
-        if let Some(offset) = tile.iter().position(|hash| *hash == leaf_hash) {
-            return Ok(Some(start + offset as u64));
+    let mut found = None;
+    let mut frontier = VerifiedFrontier::empty();
+    let mut root = frontier.root(hasher);
+    while frontier.tree_size() < tree_size {
+        let index = frontier.tree_size() / TILE_WIDTH as u64;
+        let width = (tree_size - frontier.tree_size()).min(TILE_WIDTH as u64);
+        for hash in read_hash_tile(fs, public_dir, 0, index, u8::try_from(width).ok())? {
+            if hash == leaf_hash && found.is_none() {
+                found = Some(frontier.tree_size());
+            }
+            root = frontier.append(hasher, hash)?;
         }
-        start += width;
     }
-    Ok(None)
+    if root != root_hash {
+        return Err(StoreError::Corruption(format!(
+            "the level-0 tiles do not hash to the root of the {tree_size}-entry tree"
+        )));
+    }
+    Ok(found)
 }
 
 /// Offline full-tree auditor for a published C2SP `tlog-tiles` directory (`public_dir`).
