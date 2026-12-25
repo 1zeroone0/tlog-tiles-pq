@@ -23,8 +23,12 @@
 //! An entry holds only a hash. That hides a document nobody can guess, but not a short or
 //! predictable one: anyone can hash their guess and compare.
 
+pub mod flags;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use tlog_core::contract::{
@@ -34,6 +38,7 @@ use tlog_core::policy_witness::{b64_decode, decode_dec_u64};
 use tlog_core::spec::{Hash32, SignatureType, VerifiedCheckpoint, VerifierKey, MAX_NOTE_BYTES};
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{encode_base64_bytes, RealSignatureOracle, Sha256Oracle};
+use tlog_store::read_at_most;
 
 const PROOF_HEADER: &str = "c2sp.org/tlog-proof@v1";
 const COMMITMENT_HEADER: &str = "github.com/1zeroone0/tlog-tiles-pq/commitment@v1";
@@ -42,14 +47,16 @@ const RESULT_HEADER: &str = "github.com/1zeroone0/tlog-tiles-pq/result@v1";
 /// A `u64` tree is at most 64 levels deep.
 const MAX_INCLUSION_HASHES: usize = 64;
 
-/// Largest proof file worth reading: the largest checkpoint, and as much again for the rest.
-pub const MAX_PROOF_FILE_BYTES: usize = 2 * MAX_NOTE_BYTES;
+/// Largest policy or proof file worth reading: the largest checkpoint, and as much again.
+const MAX_FILE_BYTES: usize = 2 * MAX_NOTE_BYTES;
 
 /// Why a proof was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyError {
-    /// The keys to trust make no sense together.
-    Policy(&'static str),
+    /// A file could not be read.
+    Unreadable(String),
+    /// Not a policy file that this verifier accepts.
+    Policy(String),
     /// Not a well-formed `tlog-proof@v1` file.
     Malformed(&'static str),
     /// The checkpoint is malformed, is for another log, or lacks a valid signature from every key.
@@ -63,7 +70,8 @@ pub enum VerifyError {
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Policy(why) => write!(f, "unusable keys: {why}"),
+            Self::Unreadable(why) => write!(f, "failed to read {why}"),
+            Self::Policy(why) => write!(f, "policy not accepted: {why}"),
             Self::Malformed(why) => write!(f, "not a valid proof file: {why}"),
             Self::Checkpoint(e) => write!(f, "checkpoint not accepted: {e:?}"),
             Self::NotInTree(e) => write!(f, "the document is not in the signed tree: {e:?}"),
@@ -100,6 +108,23 @@ pub fn hex(hash: Hash32) -> String {
     hash.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The SHA-256 of a file of any size.
+pub fn hash_document(path: &Path) -> Result<Hash32, VerifyError> {
+    File::open(path)
+        .and_then(Sha256Oracle::digest_reader)
+        .map_err(|e| unreadable(path, &e))
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, VerifyError> {
+    File::open(path)
+        .and_then(|file| read_at_most(file, MAX_FILE_BYTES))
+        .map_err(|e| unreadable(path, &e))
+}
+
+fn unreadable(path: &Path, error: &std::io::Error) -> VerifyError {
+    VerifyError::Unreadable(format!("'{}': {error}", path.display()))
+}
+
 /// Where the proof for a document is kept: `plan.json` has `plan.json.tlog-proof`.
 #[must_use]
 pub fn proof_path(document: &Path) -> PathBuf {
@@ -108,53 +133,166 @@ pub fn proof_path(document: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// The log and the witnesses that a reader trusts. Every key listed must have signed.
+/// A witness that a reader trusts.
+#[derive(Debug, Clone)]
+pub struct TrustedWitness {
+    pub key: VerifierKey,
+    /// Where the log asks this witness for signatures. Readers do not need it.
+    pub url: Option<String>,
+}
+
+/// The log and the witnesses that a reader trusts. All of them must have signed.
 #[derive(Debug, Clone)]
 pub struct Policy {
-    origin: Vec<u8>,
     log_keys: Vec<VerifierKey>,
-    witness_keys: Vec<VerifierKey>,
+    witnesses: Vec<TrustedWitness>,
 }
 
 impl Policy {
-    /// Refuses keys that would make "witnessed" mean less than it says: no witness at all, a witness
-    /// key whose signatures carry no time, or one key listed twice, such as a log that is its own
-    /// witness.
-    pub fn new(
-        origin: &[u8],
+    pub fn read(path: &Path) -> Result<Self, VerifyError> {
+        Self::parse(&read_file(path)?)
+    }
+
+    /// Parses a [C2SP policy file](https://c2sp.org/tlog-policy), such as:
+    ///
+    /// ```text
+    /// log <key of the log>
+    /// witness north <key of a witness> https://witness.example/
+    /// witness south <key of a witness>
+    /// group both all north south
+    /// quorum both
+    /// ```
+    ///
+    /// This verifier always wants every key to sign, and refuses a policy that asks for less:
+    ///
+    /// - All `log` lines must be keys of one log. The standard accepts a signature by any of them, so
+    ///   that a log with an Ed25519 and an ML-DSA key could get by with the weaker one.
+    /// - Each witness in the quorum must sign. If one of two were enough, one could sign for the
+    ///   commitment and the other for the result, and neither would have compared the two trees.
+    pub fn parse(file: &[u8]) -> Result<Self, VerifyError> {
+        let mut log_keys = Vec::new();
+        // Each name stands for the witnesses that must sign: one, or all members of a group.
+        let mut names: BTreeMap<&[u8], Vec<TrustedWitness>> = BTreeMap::new();
+        let mut grouped: BTreeSet<&[u8]> = BTreeSet::new();
+        let mut quorum = None;
+
+        for (number, line) in (1..).zip(file.split(|&byte| byte == b'\n')) {
+            let refuse = |why: &str| VerifyError::Policy(format!("line {number}: {why}"));
+            let parse_key = |vkey: &[u8]| {
+                VerifiedTlogCore::parse_vkey(&Sha256Oracle, vkey)
+                    .map_err(|e| refuse(&format!("bad key: {e:?}")))
+            };
+            if line
+                .iter()
+                .any(|&byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                return Err(refuse("control character"));
+            }
+            let words: Vec<&[u8]> = line
+                .split(|&byte| byte == b' ' || byte == b'\t')
+                .filter(|word| !word.is_empty())
+                .collect();
+
+            let (name, witnesses) = match words[..] {
+                [] => continue,
+                [first, ..] if first[0] == b'#' => continue,
+                [b"log", vkey] | [b"log", vkey, _] => {
+                    log_keys.push(parse_key(vkey)?);
+                    continue;
+                }
+                [b"witness", name, vkey] | [b"witness", name, vkey, _] => {
+                    let url = words.get(3).map(|url| String::from_utf8_lossy(url).into());
+                    let key = parse_key(vkey)?;
+                    (name, vec![TrustedWitness { key, url }])
+                }
+                [b"group", name, needed, ref members @ ..] if !members.is_empty() => {
+                    let needed = match needed {
+                        b"all" => members.len() as u64,
+                        b"any" => 1,
+                        k => decode_dec_u64(k).map_err(|_| refuse("bad threshold"))?,
+                    };
+                    if needed != members.len() as u64 {
+                        return Err(refuse("not every member of this group would have to sign"));
+                    }
+                    let mut witnesses = Vec::new();
+                    for &member in members {
+                        if !grouped.insert(member) {
+                            return Err(refuse("a member is already in a group"));
+                        }
+                        let member = names.get(member).ok_or_else(|| refuse("unknown member"))?;
+                        witnesses.extend(member.iter().cloned());
+                    }
+                    (name, witnesses)
+                }
+                [b"quorum", b"none"] => {
+                    return Err(refuse("without a witness, nothing shows when"))
+                }
+                [b"quorum", name] => {
+                    let witnesses = names.get(name).ok_or_else(|| refuse("unknown quorum"))?;
+                    if quorum.replace(witnesses.clone()).is_some() {
+                        return Err(refuse("second quorum line"));
+                    }
+                    continue;
+                }
+                _ => return Err(refuse("not a log, witness, group or quorum line")),
+            };
+            if name == b"none" || names.insert(name, witnesses).is_some() {
+                return Err(refuse("this name is taken"));
+            }
+        }
+        let witnesses = quorum.ok_or_else(|| VerifyError::Policy("no quorum line".into()))?;
+        Self::new(log_keys, witnesses)
+    }
+
+    /// Refuses keys that would make "witnessed" mean less than it says.
+    fn new(
         log_keys: Vec<VerifierKey>,
-        witness_keys: Vec<VerifierKey>,
+        witnesses: Vec<TrustedWitness>,
     ) -> Result<Self, VerifyError> {
-        if log_keys.is_empty() {
-            return Err(VerifyError::Policy("no log key"));
+        let refuse = |why: &str| Err(VerifyError::Policy(why.into()));
+        let Some(first) = log_keys.first() else {
+            return refuse("no log line");
+        };
+        if log_keys.iter().any(|key| key.key_name != first.key_name) {
+            return refuse("the log lines name more than one log");
         }
-        if witness_keys.is_empty() {
-            return Err(VerifyError::Policy("no witness key"));
-        }
-        if witness_keys
+        if witnesses
             .iter()
-            .any(|key| key.sig_type != SignatureType::MlDsa44CheckpointCosig)
+            .any(|witness| witness.key.sig_type != SignatureType::MlDsa44CheckpointCosig)
         {
-            return Err(VerifyError::Policy(
-                "a witness key must be ML-DSA-44 (0x06), because Ed25519 log signatures carry no time",
-            ));
+            return refuse(
+                "a witness key must be ML-DSA-44 (0x06): an Ed25519 log key signs no time",
+            );
         }
         let mut public_keys: Vec<&[u8]> = log_keys
             .iter()
-            .chain(&witness_keys)
+            .chain(witnesses.iter().map(|witness| &witness.key))
             .map(|key| key.public_key.as_slice())
             .collect();
         public_keys.sort_unstable();
         if public_keys.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(VerifyError::Policy(
-                "one key is listed twice, so it would vouch for itself",
-            ));
+            return refuse("one key is listed twice, so it would vouch for itself");
         }
         Ok(Self {
-            origin: origin.to_vec(),
             log_keys,
-            witness_keys,
+            witnesses,
         })
+    }
+
+    /// The name of the log, which every checkpoint starts with.
+    #[must_use]
+    pub fn origin(&self) -> &[u8] {
+        &self.log_keys[0].key_name
+    }
+
+    #[must_use]
+    pub fn log_keys(&self) -> &[VerifierKey] {
+        &self.log_keys
+    }
+
+    #[must_use]
+    pub fn witnesses(&self) -> &[TrustedWitness] {
+        &self.witnesses
     }
 
     /// Checks that all of `keys` signed this checkpoint of this log.
@@ -168,7 +306,7 @@ impl Policy {
             &Sha256Oracle,
             &RealSignatureOracle,
             checkpoint,
-            &self.origin,
+            self.origin(),
             &keys,
         )
         .map_err(VerifyError::Checkpoint)
@@ -181,11 +319,11 @@ impl Policy {
         // read each witness's time from a check that leaves that key out.
         let untimed = |key: &&VerifierKey| key.sig_type == SignatureType::Ed25519;
         let mut latest = 0;
-        for witness in &self.witness_keys {
-            let keys = self.log_keys.iter().filter(untimed).chain([witness]);
+        for witness in &self.witnesses {
+            let keys = self.log_keys.iter().filter(untimed).chain([&witness.key]);
             let time = self.check(checkpoint, keys)?.min_cosig_timestamp();
             latest =
-                latest.max(time.ok_or(VerifyError::Policy("a witness signature has no time"))?);
+                latest.max(time.ok_or(VerifyError::Checkpoint(NoteError::RequiredKeyMissing))?);
         }
         Ok(latest)
     }
@@ -213,7 +351,12 @@ pub struct TlogProof {
 }
 
 impl TlogProof {
-    /// Reads a proof file. Nothing in it is trusted until [`verify`](Self::verify) succeeds.
+    /// Reads the proof of a document from the file next to it.
+    pub fn read_for(document: &Path) -> Result<Self, VerifyError> {
+        Self::parse(&read_file(&proof_path(document))?)
+    }
+
+    /// Parses a proof file. Nothing in it is trusted until [`verify`](Self::verify) succeeds.
     pub fn parse(file: &[u8]) -> Result<Self, VerifyError> {
         let mut rest = file;
         let mut next_line = || {

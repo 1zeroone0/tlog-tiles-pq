@@ -1,20 +1,26 @@
-//! Proof files and the commitment/result check. Each refusal changes one thing in a valid case.
+//! Policy files, proof files, and the commitment/result check. Each refusal changes one thing in a
+//! valid case.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 use tlog_core::contract::{HashOracle, MerkleContract, NoteError, ProofError};
-use tlog_core::spec::{Hash32, VerifierKey};
+use tlog_core::spec::Hash32;
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{signature_line, Ed25519Key, HybridCheckpointSigner, MlDsa44Key, Sha256Oracle};
 use verify_proof::{
-    commitment_entry, result_entry, verify_result, Logged, Policy, TlogProof, VerifyError,
+    commitment_entry, proof_path, result_entry, verify_result, Logged, Policy, TlogProof,
+    VerifyError,
 };
 
 const ORIGIN: &[u8] = b"example.com/log";
 /// The log lies about its own time to show that nobody reads it.
 const LOG_TIME: u64 = 1;
 
-fn log_signer() -> HybridCheckpointSigner {
-    let ed25519 = Ed25519Key::from_seed(ORIGIN.to_vec(), &[1; 32]).expect("key");
-    let ml_dsa = MlDsa44Key::from_seed(ORIGIN.to_vec(), &[2; 32]).expect("key");
+fn log_signer(origin: &[u8]) -> HybridCheckpointSigner {
+    let ed25519 = Ed25519Key::from_seed(origin.to_vec(), &[1; 32]).expect("key");
+    let ml_dsa = MlDsa44Key::from_seed(origin.to_vec(), &[2; 32]).expect("key");
     HybridCheckpointSigner::new(Some(ed25519), ml_dsa).expect("signer")
 }
 
@@ -23,12 +29,22 @@ fn witness(seed: u8) -> MlDsa44Key {
     MlDsa44Key::from_seed(name, &[seed; 32]).expect("key")
 }
 
+/// A policy file that wants both keys of the log and all of `witnesses`.
+fn policy_file(origin: &[u8], witnesses: &[u8]) -> String {
+    let mut file = String::new();
+    for key in log_signer(origin).vkeys() {
+        file += &format!("log {key}\n");
+    }
+    let mut names = String::new();
+    for &seed in witnesses {
+        file += &format!("witness w{seed} {}\n", witness(seed).vkey());
+        names += &format!(" w{seed}");
+    }
+    file + &format!("group everyone all{names}\nquorum everyone\n")
+}
+
 fn policy(witnesses: &[u8]) -> Policy {
-    let witness_keys = witnesses
-        .iter()
-        .map(|&seed| witness(seed).verifier_key().clone())
-        .collect();
-    Policy::new(ORIGIN, log_signer().verifier_keys(), witness_keys).expect("policy")
+    Policy::parse(policy_file(ORIGIN, witnesses).as_bytes()).expect("policy")
 }
 
 fn leaf(entry: &[u8]) -> Hash32 {
@@ -66,7 +82,7 @@ fn path(leaves: &[Hash32], index: usize) -> Vec<Hash32> {
 fn prove(entries: &[Vec<u8>], index: usize, witnesses: &[(u8, u64)]) -> TlogProof {
     let leaves: Vec<Hash32> = entries.iter().map(|entry| leaf(entry)).collect();
     let (size, root) = (leaves.len() as u64, root(&leaves));
-    let mut checkpoint = log_signer()
+    let mut checkpoint = log_signer(ORIGIN)
         .sign_checkpoint(ORIGIN, size, root, LOG_TIME)
         .expect("sign");
     for &(seed, time) in witnesses {
@@ -226,13 +242,9 @@ fn a_proof_is_refused_if_any_part_of_it_changes() {
         refused(&swapped, entry),
         VerifyError::Checkpoint(NoteError::KnownKeySignatureInvalid)
     );
-    // A different log.
-    let elsewhere = Policy::new(
-        b"example.com/other",
-        log_signer().verifier_keys(),
-        vec![witness(7).verifier_key().clone()],
-    )
-    .expect("policy");
+    // A different log with the same keys.
+    let elsewhere = policy_file(b"example.com/other", &[7]);
+    let elsewhere = Policy::parse(elsewhere.as_bytes()).expect("policy");
     assert_eq!(
         good.verify(&elsewhere, entry),
         Err(VerifyError::Checkpoint(NoteError::OriginMismatch))
@@ -261,24 +273,188 @@ fn with_several_witnesses_all_must_sign_and_the_latest_time_counts() {
 }
 
 #[test]
-fn a_policy_that_proves_nothing_is_refused() {
-    let log = log_signer().verifier_keys();
-    let [ed25519, ml_dsa] = [log[0].clone(), log[1].clone()];
-    let honest = witness(7).verifier_key().clone();
-    let renamed = MlDsa44Key::from_seed(b"witness.example/alias".to_vec(), &[7; 32])
-        .expect("key")
-        .verifier_key()
-        .clone();
-    let build = |log: &[&VerifierKey], witnesses: &[&VerifierKey]| {
-        let owned = |keys: &[&VerifierKey]| keys.iter().map(|&key| key.clone()).collect();
-        Policy::new(ORIGIN, owned(log), owned(witnesses)).is_ok()
+fn policy_files_are_read_strictly() {
+    let log = log_signer(ORIGIN).vkeys();
+    let alias = MlDsa44Key::from_seed(b"witness.example/alias".to_vec(), &[7; 32]).expect("key");
+    let parse = |text: &str| {
+        let text = text
+            .replace("<ed>", &log[0])
+            .replace("<pq>", &log[1])
+            .replace("<other log>", &log_signer(b"example.com/other").vkeys()[0])
+            .replace("<w7>", &witness(7).vkey())
+            .replace("<w8>", &witness(8).vkey())
+            .replace("<w7 renamed>", &alias.vkey());
+        Policy::parse(text.as_bytes())
     };
-    assert!(build(&[&ed25519, &ml_dsa], &[&honest]));
-    assert!(!build(&[], &[&honest]), "no log");
-    assert!(!build(&[&ed25519], &[]), "no witness");
-    assert!(!build(&[&ml_dsa], &[&ed25519]), "a witness without a time");
-    assert!(!build(&[&ed25519, &ml_dsa], &[&ml_dsa]), "own witness");
-    assert!(!build(&[&ed25519], &[&honest, &renamed]), "counted twice");
+
+    let (w7, w8) = ("witness.example/7", "witness.example/8");
+    for (text, names) in [
+        ("log <ed>\nlog <pq>\nwitness a <w7>\nquorum a\n", vec![w7]),
+        (
+            "# note\n\n \tlog\t<ed>  https://l/ \nwitness a <w7>\nquorum a",
+            vec![w7],
+        ),
+        (
+            "log <ed>\nwitness a <w7>\nwitness b <w8>\nquorum b\n",
+            vec![w8],
+        ),
+        (
+            "log <ed>\nwitness a <w7>\nwitness b <w8>\ngroup g any a\ngroup h 2 g b\nquorum h\n",
+            vec![w7, w8],
+        ),
+    ] {
+        let policy = parse(text).unwrap_or_else(|e| panic!("{text}{e}"));
+        assert_eq!(policy.origin(), ORIGIN);
+        let found = policy.witnesses().iter().map(|w| w.key.key_name.clone());
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            names.iter().map(|n| n.as_bytes()).collect::<Vec<_>>()
+        );
+    }
+    let policy = parse("log <ed>\nwitness a <w7> https://w/\nquorum a\n").expect("policy");
+    assert_eq!(policy.witnesses()[0].url.as_deref(), Some("https://w/"));
+
+    let two = "log <ed>\nwitness a <w7>\nwitness b <w8>\n";
+    for (text, why) in [
+        ("witness a <w7>\nquorum a\n", "no log line"),
+        (
+            "log <ed>\nlog <other log>\nwitness a <w7>\nquorum a\n",
+            "more than one log",
+        ),
+        ("log <ed>\nwitness a <w7>\n", "no quorum line"),
+        ("log <ed>\nquorum none\n", "nothing shows when"),
+        (
+            "log <ed>\nquorum a\nwitness a <w7>\n",
+            "line 2: unknown quorum",
+        ),
+        (
+            "log <ed>\nwitness a <w7>\nquorum a\nquorum a\n",
+            "second quorum",
+        ),
+        (
+            &format!("{two}group g any a b\nquorum g\n"),
+            "not every member",
+        ),
+        (
+            &format!("{two}group g 1 a b\nquorum g\n"),
+            "not every member",
+        ),
+        (
+            &format!("{two}group g 3 a b\nquorum g\n"),
+            "not every member",
+        ),
+        (&format!("{two}group g 02 a b\nquorum g\n"), "bad threshold"),
+        (
+            &format!("{two}group g all\nquorum g\n"),
+            "not a log, witness",
+        ),
+        (
+            &format!("{two}group g all a a\nquorum g\n"),
+            "already in a group",
+        ),
+        (
+            &format!("{two}group g all a c\nquorum g\n"),
+            "unknown member",
+        ),
+        (&format!("{two}group a all b\nquorum a\n"), "name is taken"),
+        (
+            "log <ed>\nwitness none <w7>\nquorum none\n",
+            "line 2: this name is taken",
+        ),
+        ("log <ed> https://l/ more\n", "not a log, witness"),
+        ("LOG <ed>\n", "not a log, witness"),
+        ("log <ed>\r\n", "control character"),
+        ("log nonsense\n", "line 1: bad key"),
+        // Keys that would make "witnessed" mean less than it says.
+        ("log <pq>\nwitness a <ed>\nquorum a\n", "must be ML-DSA-44"),
+        ("log <pq>\nwitness a <pq>\nquorum a\n", "listed twice"),
+        (
+            "log <ed>\nlog <pq>\nlog <ed>\nwitness a <w7>\nquorum a\n",
+            "listed twice",
+        ),
+        (
+            "log <ed>\nwitness a <w7>\nwitness b <w7 renamed>\ngroup g all a b\nquorum g\n",
+            "listed twice",
+        ),
+    ] {
+        match parse(text) {
+            Err(VerifyError::Policy(msg)) => assert!(msg.contains(why), "{text}gave: {msg}"),
+            other => panic!("{text}gave {other:?}"),
+        }
+    }
+}
+
+/// Runs the command line that a reader would type. Returns its exit code and what it printed.
+fn verify_proof(dir: &Path, args: &str) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_verify-proof"))
+        .current_dir(dir)
+        .args(args.split(' '))
+        .output()
+        .expect("run verify-proof");
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.code(), String::from_utf8(text).expect("text"))
+}
+
+#[test]
+fn a_reader_checks_files_from_the_command_line() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let write = |name: &str, data: &[u8]| fs::write(dir.path().join(name), data).expect("write");
+    let case = Case::new();
+    write("policy", policy_file(ORIGIN, &[7]).as_bytes());
+    for (name, proof) in [
+        ("plan", case.plan_proof(1)),
+        ("result", case.result_proof()),
+    ] {
+        write(name, name.as_bytes());
+        let proof_file = proof_path(&dir.path().join(name));
+        fs::write(proof_file, proof.to_bytes()).expect("write");
+    }
+
+    let commitment = "commitment --policy policy --commitment plan";
+    let result = "result --policy policy --commitment plan --result result";
+    assert_eq!(
+        verify_proof(dir.path(), commitment),
+        (
+            Some(0),
+            "OK commitment index=0 tree_size=1 witnessed_at=100\n".into()
+        )
+    );
+    assert_eq!(
+        verify_proof(dir.path(), result),
+        (
+            Some(0),
+            "OK result index=2 tree_size=3 witnessed_at=200 commitment_index=0 commitment_witnessed_at=100\n"
+                .into()
+        )
+    );
+
+    let refused = |args: &str, why: &str| {
+        let (code, text) = verify_proof(dir.path(), args);
+        assert!(
+            code == Some(1) && text.contains(why),
+            "{args} gave {code:?}: {text}"
+        );
+    };
+    write("result", b"better result");
+    refused(
+        result,
+        "result 'result': the document is not in the signed tree",
+    );
+    write("plan", b"better plan");
+    refused(
+        result,
+        "commitment 'plan': the document is not in the signed tree",
+    );
+    refused(
+        commitment,
+        "commitment 'plan': the document is not in the signed tree",
+    );
+    fs::remove_file(dir.path().join("plan.tlog-proof")).expect("remove");
+    refused(commitment, "failed to read 'plan.tlog-proof'");
+    refused(
+        "commitment --policy missing --commitment plan",
+        "failed to read 'missing'",
+    );
 }
 
 #[test]

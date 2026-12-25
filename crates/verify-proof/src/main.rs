@@ -7,7 +7,6 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fmt;
 use std::fs::File;
 use std::path::Path;
 use std::process::ExitCode;
@@ -20,8 +19,9 @@ use tlog_store::{
     audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
     read_at_most, RealFs,
 };
+use verify_proof::flags::{Flags, UsageError};
 use verify_proof::{
-    commitment_entry, hex, proof_path, verify_result, Policy, TlogProof, MAX_PROOF_FILE_BYTES,
+    commitment_entry, hash_document, hex, verify_result, Policy, TlogProof, VerifyError,
 };
 
 const USAGE: &str = "\
@@ -30,13 +30,14 @@ Usage:
   verify-proof inclusion   --origin <origin> --vkey <vkey>... --checkpoint <file> --tiles <dir> --index <u64> --entry <file>
   verify-proof consistency --origin <origin> --vkey <vkey>... --old <checkpoint> --new <checkpoint> --tiles <dir>
   verify-proof audit-dir   --origin <origin> --vkey <vkey>... --log-dir <dir>
-  verify-proof commitment  --origin <origin> --vkey <vkey>... --witness <vkey>... --commitment <file>
-  verify-proof result      --origin <origin> --vkey <vkey>... --witness <vkey>... --commitment <file> --result <file>
+  verify-proof commitment  --policy <file> --commitment <document>
+  verify-proof result      --policy <file> --commitment <document> --result <document>
   verify-proof --help | -h
 
 Notes:
-  --vkey and --witness may be repeated. Every key given must have signed.
-  commitment and result read the proof of each document from <file>.tlog-proof.
+  --vkey may be repeated. Every key given must have signed.
+  --policy lists the keys of the log and its witnesses (c2sp.org/tlog-policy).
+  The proof of each document is read from <document>.tlog-proof.
   Exit 0 = verified, 1 = verification/I/O error, 2 = CLI usage error.";
 
 enum CliError {
@@ -44,11 +45,15 @@ enum CliError {
     Verify(String),
 }
 
-impl fmt::Display for CliError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Usage(msg) | Self::Verify(msg) => f.write_str(msg),
-        }
+impl From<UsageError> for CliError {
+    fn from(e: UsageError) -> Self {
+        Self::Usage(e.0)
+    }
+}
+
+impl From<VerifyError> for CliError {
+    fn from(e: VerifyError) -> Self {
+        Self::Verify(e.to_string())
     }
 }
 
@@ -90,52 +95,6 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "commitment" => cmd_commitment(rest),
         "result" => cmd_result(rest),
         other => Err(CliError::Usage(format!("unknown subcommand '{other}'"))),
-    }
-}
-
-/// The `--flag value` and `--flag=value` arguments of one subcommand.
-struct Flags(Vec<(String, String)>);
-
-impl Flags {
-    fn parse(args: &[String], known: &[&str]) -> Result<Self, CliError> {
-        let mut found = Vec::new();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            let (flag, inline) = match arg.split_once('=') {
-                Some((flag, value)) => (flag, Some(value.to_string())),
-                None => (arg.as_str(), None),
-            };
-            if !known.contains(&flag) {
-                return Err(CliError::Usage(format!("unexpected argument '{arg}'")));
-            }
-            let value = inline
-                .or_else(|| args.next().cloned())
-                .ok_or_else(|| CliError::Usage(format!("missing value for {flag}")))?;
-            found.push((flag.to_string(), value));
-        }
-        Ok(Self(found))
-    }
-
-    /// Every value of a flag that must appear at least once.
-    fn all(&self, flag: &str) -> Result<Vec<&str>, CliError> {
-        let values: Vec<&str> = self
-            .0
-            .iter()
-            .filter(|(name, _)| name == flag)
-            .map(|(_, value)| value.as_str())
-            .collect();
-        if values.is_empty() {
-            return Err(CliError::Usage(format!("missing required flag {flag}")));
-        }
-        Ok(values)
-    }
-
-    /// The value of a flag that must appear exactly once.
-    fn one(&self, flag: &str) -> Result<&str, CliError> {
-        match self.all(flag)?[..] {
-            [value] => Ok(value),
-            _ => Err(CliError::Usage(format!("duplicate flag {flag}"))),
-        }
     }
 }
 
@@ -379,30 +338,16 @@ fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn load_policy(flags: &Flags) -> Result<Policy, CliError> {
-    let origin = flags.one("--origin")?;
-    let (log_keys, witness_keys) = (flags.all("--vkey")?, flags.all("--witness")?);
-    let (log_keys, witness_keys) = (parse_vkeys(&log_keys)?, parse_vkeys(&witness_keys)?);
-    Policy::new(origin.as_bytes(), log_keys, witness_keys)
-        .map_err(|e| CliError::Verify(e.to_string()))
-}
-
-/// Hashes a document and reads the proof file next to it.
-fn load_document(path: &str) -> Result<(Hash32, TlogProof), CliError> {
-    let hash = File::open(path)
-        .and_then(Sha256Oracle::digest_reader)
-        .map_err(|e| CliError::Verify(format!("failed to read '{path}': {e}")))?;
-    let proof_path = proof_path(Path::new(path)).display().to_string();
-    let proof = TlogProof::parse(&read_bytes(&proof_path, "proof", MAX_PROOF_FILE_BYTES)?)
-        .map_err(|e| CliError::Verify(format!("'{proof_path}': {e}")))?;
-    Ok((hash, proof))
+fn load_document(path: &str) -> Result<(Hash32, TlogProof), VerifyError> {
+    let path = Path::new(path);
+    Ok((hash_document(path)?, TlogProof::read_for(path)?))
 }
 
 fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
-    let flags = Flags::parse(args, &["--origin", "--vkey", "--witness", "--commitment"])?;
-    let commitment = flags.one("--commitment")?;
-    let policy = load_policy(&flags)?;
+    let flags = Flags::parse(args, &["--policy", "--commitment"])?;
+    let (policy, commitment) = (flags.one("--policy")?, flags.one("--commitment")?);
 
+    let policy = Policy::read(Path::new(policy))?;
     let (hash, proof) = load_document(commitment)?;
     let logged = proof
         .verify(&policy, &commitment_entry(hash))
@@ -415,19 +360,11 @@ fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
 }
 
 fn cmd_result(args: &[String]) -> Result<(), CliError> {
-    let flags = Flags::parse(
-        args,
-        &[
-            "--origin",
-            "--vkey",
-            "--witness",
-            "--commitment",
-            "--result",
-        ],
-    )?;
+    let flags = Flags::parse(args, &["--policy", "--commitment", "--result"])?;
+    let policy = flags.one("--policy")?;
     let (commitment, result) = (flags.one("--commitment")?, flags.one("--result")?);
-    let policy = load_policy(&flags)?;
 
+    let policy = Policy::read(Path::new(policy))?;
     let (commitment_hash, commitment_proof) = load_document(commitment)?;
     let (result_hash, result_proof) = load_document(result)?;
     // On its own first, so that an error names the right document.
