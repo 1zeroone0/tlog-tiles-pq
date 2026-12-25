@@ -188,7 +188,7 @@ pub struct LogStore<F: StoreFs, H: HashOracle, V: SignatureOracle, S: Checkpoint
     poisoned: bool,
     frontier: VerifiedFrontier,
     root_hash: Hash32,
-    checkpoint_bytes: Option<Vec<u8>>,
+    checkpoint_bytes: Vec<u8>,
     last_timestamp: u64,
     staging_seq: u64,
 }
@@ -196,20 +196,25 @@ pub struct LogStore<F: StoreFs, H: HashOracle, V: SignatureOracle, S: Checkpoint
 impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStore<F, H, V, S> {
     /// Open or create the log at `root_dir`, finishing any append that a crash interrupted.
     ///
-    /// An append writes its entries first, then their hash tiles, then the checkpoint. So entries
-    /// past the checkpoint are an unfinished append, and opening hashes and signs them.
+    /// A new log signs its empty tree at once, so every log has a checkpoint. An append writes its
+    /// entries first, then their hash tiles, then the next checkpoint. So entries past the checkpoint
+    /// are an unfinished append, and opening hashes and signs them.
+    ///
+    /// `timestamp_unix_s` is the time to sign, if either of these needs a signature.
     ///
     /// Opening fails, and signs nothing, if:
     /// - another store holds the directory lock,
+    /// - there are tiles but no checkpoint,
     /// - the checkpoint does not verify, or the tiles do not hash to its root,
     /// - the bundle holding the last committed entry does not match its level-0 tile,
-    /// - an entry past the checkpoint does not match a tile that already covers it,
-    /// - tiles cover entries that are missing, or
+    /// - an entry past the checkpoint does not match a level-0 tile that already covers it,
+    /// - level-0 tiles cover entries that are missing, or
     /// - it would have to sign with an earlier time than the checkpoint's.
     ///
     /// Only the right edge is read, so opening stays fast. [`audit_log_dir`](crate::audit_log_dir)
-    /// checks every entry. Neither can notice that the whole directory was replaced by an older
-    /// copy: only someone who remembers the newer checkpoint, such as a witness, can.
+    /// checks every entry. Neither can notice that the checkpoint is an older one, say because the
+    /// directory was restored from a backup: only someone who remembers the newer checkpoint, such as
+    /// a witness, can.
     pub fn open(
         mut fs: F,
         hasher: H,
@@ -217,9 +222,9 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         signer: S,
         root_dir: impl Into<String>,
         origin: Vec<u8>,
-        recovery_timestamp_unix_s: u64,
+        timestamp_unix_s: u64,
     ) -> Result<Self, StoreError> {
-        if recovery_timestamp_unix_s == 0 {
+        if timestamp_unix_s == 0 {
             return Err(StoreError::InvalidTimestamp);
         }
         if validate_origin_or_cosigner_name(&origin, true).is_err() {
@@ -254,27 +259,34 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             fs.sync_dir(&staging_dir)?;
         }
 
-        // 4. Verify existing public/checkpoint (fail-stop on any corruption — NEVER re-sign over it).
+        // 4. The checkpoint is the only record of what has been signed. If it is lost or damaged,
+        //    stop: signing again could contradict it. A new log has one before it has any tile.
         let checkpoint_path = join_path(&public_dir, "checkpoint");
-        let (base_size, base_root, last_timestamp, checkpoint_bytes) =
-            if fs.exists(&checkpoint_path)? {
-                let raw_cp = fs.read_file(&checkpoint_path, MAX_NOTE_BYTES)?;
-                let verified = VerifiedTlogCore::verify_checkpoint_note(
-                    &hasher,
-                    &verifier,
-                    &raw_cp,
-                    &origin,
-                    signer.required_vkeys(),
-                )?;
-                (
-                    verified.tree_size(),
-                    verified.root_hash(),
-                    verified.min_cosig_timestamp().unwrap_or(0),
-                    Some(raw_cp),
-                )
-            } else {
-                (0, hasher.sha256(&[]), 0, None)
-            };
+        let is_new = !fs.exists(&checkpoint_path)?;
+        if is_new && fs.exists(&join_path(&public_dir, "tile"))? {
+            return Err(StoreError::Corruption(
+                "the checkpoint is missing, but the log is not new: put back the newest copy of it"
+                    .to_string(),
+            ));
+        }
+        let (base_size, base_root, last_timestamp, checkpoint_bytes) = if is_new {
+            (0, hasher.sha256(&[]), 0, Vec::new())
+        } else {
+            let raw_cp = fs.read_file(&checkpoint_path, MAX_NOTE_BYTES)?;
+            let verified = VerifiedTlogCore::verify_checkpoint_note(
+                &hasher,
+                &verifier,
+                &raw_cp,
+                &origin,
+                signer.required_vkeys(),
+            )?;
+            (
+                verified.tree_size(),
+                verified.root_hash(),
+                verified.min_cosig_timestamp().unwrap_or(0),
+                raw_cp,
+            )
+        };
 
         // 5. The tiles on the right edge must hash to the checkpoint's root.
         let frontier = resume_frontier(&fs, &hasher, &public_dir, base_size, base_root)?;
@@ -322,9 +334,9 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             staging_seq: 0,
         };
 
-        if entries_size > base_size {
-            store.check_timestamp(recovery_timestamp_unix_s)?;
-            store.finish_append(hashed_size, entries_size, recovery_timestamp_unix_s)?;
+        if is_new || entries_size > base_size {
+            store.check_timestamp(timestamp_unix_s)?;
+            store.finish_append(hashed_size, entries_size, timestamp_unix_s)?;
         }
 
         Ok(store)
@@ -439,9 +451,9 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         self.poisoned
     }
 
-    /// Latest durably published signed checkpoint note bytes (`None` for an empty fresh log).
-    pub fn checkpoint_bytes(&self) -> Option<&[u8]> {
-        self.checkpoint_bytes.as_deref()
+    /// The newest checkpoint, as published.
+    pub fn checkpoint_bytes(&self) -> &[u8] {
+        &self.checkpoint_bytes
     }
 
     /// Timestamp of the newest checkpoint (0 if none). New checkpoints cannot be earlier.
@@ -472,8 +484,8 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         self.fs
     }
 
-    /// Hash, sign and publish entries whose bundles are already durable. Appends and recovery both
-    /// end here, so this is the only place that asks for a signature.
+    /// Hash, sign and publish entries whose bundles are already durable. Appending, recovering and
+    /// creating a log (with no entries) all end here, so nothing else asks for a signature.
     ///
     /// The order is what makes a crash safe: tiles, then checkpoint, then clean-up. A reader who can
     /// see the new checkpoint can see everything it covers.
@@ -505,7 +517,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             self.sign_and_publish_checkpoint(tree_size, root_hash, timestamp_unix_s)?;
         self.frontier = frontier;
         self.root_hash = root_hash;
-        self.checkpoint_bytes = Some(checkpoint_bytes.clone());
+        self.checkpoint_bytes = checkpoint_bytes.clone();
         self.last_timestamp = timestamp_unix_s;
 
         self.cleanup_superseded_partials(filled_bundles, &filled_tiles);
@@ -531,8 +543,8 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             let index = next / tile_w;
             let start = index * tile_w;
             let width = (entries_size - start).min(tile_w) as usize;
-            // If the checkpoint was lost, tiles are the only record of what it covered. Matching
-            // them is what stops an entry edited since then from being signed as if it were new.
+            // If the checkpoint is an older copy, some of these entries were signed before. Matching
+            // the tiles stops one that was edited since from being signed as if it were new.
             let hashed = hashed_size.saturating_sub(start).min(width as u64) as usize;
             let (entries, hashes) = read_bundle(
                 &self.fs,

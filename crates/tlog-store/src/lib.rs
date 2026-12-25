@@ -434,7 +434,6 @@ mod tests {
         .expect("open empty store");
         assert_eq!(store.tree_size(), 0);
         assert_eq!(store.root_hash(), ToyHasher.sha256(&[]));
-        assert!(store.checkpoint_bytes().is_none());
 
         let mut checkpoints: Vec<(u64, Hash32)> = Vec::new();
         let batch_sizes = [1usize, 4, 250, 1, 1, 255, 88]; // 1, 5, 255, 256, 257, 512, 600
@@ -718,6 +717,7 @@ mod tests {
             1,
         )
         .expect("open");
+        let files_before = fs.state.borrow().files.clone();
 
         let empty: &[&[u8]] = &[];
         assert_eq!(store.append_batch(empty, 1), Err(StoreError::EmptyBatch));
@@ -734,7 +734,7 @@ mod tests {
             !store.is_poisoned(),
             "input validation must not poison store"
         );
-        assert!(fs.state.borrow().files.is_empty(), "nothing was written");
+        assert_eq!(fs.state.borrow().files, files_before, "must not write");
         let receipt = store.append_batch(&[b"first"], 1).expect("still works");
         assert_eq!(receipt.start_index, 0);
 
@@ -800,44 +800,93 @@ mod tests {
     }
 
     #[test]
-    fn lost_checkpoint_is_rebuilt_with_the_same_root() {
+    fn a_new_log_signs_its_empty_tree_once() {
         let signer = MockSigner::new();
-        let (fs, root) = closed_log(&signer, &[&["plan"], &["result: FAIL", "notes"]]);
+        let fs = MemFs::new();
+        let store = open_log(&fs, &signer).expect("create");
+        assert_eq!(store.tree_size(), 0);
+        let published = fs.get_file(CHECKPOINT).expect("checkpoint");
+        assert_eq!(store.checkpoint_bytes(), published);
+        drop(store);
+
+        let store = open_log(&fs, &signer).expect("reopen");
+        assert_eq!(store.checkpoint_bytes(), published);
+        assert_eq!(signer.call_count(), 1);
+    }
+
+    #[test]
+    fn a_lost_checkpoint_is_refused_until_it_is_put_back() {
+        let signer = MockSigner::new();
+        let entries: Vec<String> = (0..600).map(|i| format!("entry {i}")).collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let (fs, root) = closed_log(&signer, &[&entries]);
+        let checkpoint = fs.get_file(CHECKPOINT).expect("checkpoint");
         fs.delete_file(CHECKPOINT);
 
-        let store = open_log(&fs, &signer).expect("rebuild from entries");
+        // The rest alone could pass for a log that never finished its first append. It could look
+        // empty as well, or shorter than it was, if it lost more files.
+        assert_refused(&fs, "the checkpoint is missing");
+        for index in ["000", "001"] {
+            let paths = ["entries", "0"].map(|dir| format!("/log/public/tile/{dir}/{index}"));
+            let kept = paths.each_ref().map(|path| fs.get_file(path));
+            for path in &paths {
+                fs.delete_file(path);
+            }
+            assert_refused(&fs, "the checkpoint is missing");
+            for (path, data) in paths.iter().zip(kept) {
+                fs.put_file(path, data.expect("published file"));
+            }
+        }
+
+        fs.put_file(CHECKPOINT, checkpoint);
+        let store = open_log(&fs, &signer).expect("open");
+        assert_eq!((store.tree_size(), store.root_hash()), (600, root));
+    }
+
+    /// A closed log of `batches`, except that its checkpoint is the one from after the first batch,
+    /// as if that one file had been restored from a backup.
+    fn log_with_an_older_checkpoint(batches: &[&[&str]]) -> MemFs {
+        let (older, _) = closed_log(&MockSigner::new(), &batches[..1]);
+        let (fs, _) = closed_log(&MockSigner::new(), batches);
+        fs.put_file(CHECKPOINT, older.get_file(CHECKPOINT).expect("checkpoint"));
+        fs
+    }
+
+    #[test]
+    fn an_older_checkpoint_is_brought_up_to_date() {
+        let batches: [&[&str]; 2] = [&["plan"], &["result: FAIL", "notes"]];
+        let (_, root) = closed_log(&MockSigner::new(), &batches);
+        let fs = log_with_an_older_checkpoint(&batches);
+        let store = open_log(&fs, &MockSigner::new()).expect("open");
         assert_eq!((store.tree_size(), store.root_hash()), (3, root));
     }
 
     #[test]
-    fn edited_entry_is_not_signed_when_the_checkpoint_is_lost() {
-        let (fs, _) = closed_log(&MockSigner::new(), &[&["plan"], &["result: FAIL", "notes"]]);
+    fn edited_entry_is_not_signed_over_an_older_checkpoint() {
+        let fs = log_with_an_older_checkpoint(&[&["plan"], &["result: FAIL", "notes"]]);
         fs.put_file(
             "/log/public/tile/entries/000.p/3",
             bundle(&["plan", "result: PASS", "notes"]),
         );
-        fs.delete_file(CHECKPOINT);
         assert_refused(&fs, "does not match the level-0 tile");
     }
 
     #[test]
     fn edited_entry_is_not_signed_when_only_an_older_tile_covers_it() {
-        // A third entry was written, but the crash came before its tile. Then the checkpoint was
-        // lost and entry 0 was edited. The only evidence left is the two-entry tile.
+        // A third entry was written, but the crash came before its tile. Then entry 0 was edited, in
+        // the newer bundle only.
         let (fs, _) = closed_log(&MockSigner::new(), &[&["result: FAIL", "notes"]]);
         fs.put_file(
             "/log/public/tile/entries/000.p/3",
             bundle(&["result: PASS", "notes", "more"]),
         );
-        fs.delete_file(CHECKPOINT);
         assert_refused(&fs, "does not match the level-0 tile");
     }
 
     #[test]
-    fn missing_entries_are_not_signed_away_when_the_checkpoint_is_lost() {
-        let (fs, _) = closed_log(&MockSigner::new(), &[&["plan"], &["result: FAIL"]]);
+    fn missing_entries_are_not_signed_away_over_an_older_checkpoint() {
+        let fs = log_with_an_older_checkpoint(&[&["plan"], &["result: FAIL"]]);
         fs.delete_file("/log/public/tile/entries/000.p/2");
-        fs.delete_file(CHECKPOINT);
         assert_refused(&fs, "entries are missing");
     }
 
@@ -873,12 +922,19 @@ mod tests {
 
     #[test]
     fn published_files_are_never_changed() {
-        // With the checkpoint lost and an upper tile damaged, recovery would rewrite that tile.
+        // The second append wrote everything except its checkpoint, so recovery writes it all again.
+        // A damaged tile must not be replaced on the way.
         let entries: Vec<String> = (0..257).map(|i| format!("entry-{i}")).collect();
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let (fs, _) = closed_log(&MockSigner::new(), &[&entries]);
+        let (before, after) = entries.split_at(255);
+        let (fs, _) = closed_log(&MockSigner::new(), &[before]);
+        let (finished, _) = closed_log(&MockSigner::new(), &[before, after]);
+        for (path, data) in &finished.state.borrow().files {
+            if path != CHECKPOINT {
+                fs.put_file(path, data.clone());
+            }
+        }
         fs.put_file("/log/public/tile/1/000.p/1", vec![0; 32]);
-        fs.delete_file(CHECKPOINT);
         assert_refused(&fs, "refusing to change published file 'tile/1/000.p/1'");
     }
 
@@ -1145,7 +1201,7 @@ mod tests {
         )
         .expect("open");
         store.append_batch(&[b"entry-0"], 10).expect("commit 1");
-        assert_eq!(signer.call_count(), 1);
+        let signed_before = signer.call_count();
 
         // Corrupt 1 payload bit inside the existing partial entry bundle on disk.
         let bundle_path = "/log/public/tile/entries/000.p/1";
@@ -1162,7 +1218,7 @@ mod tests {
             "expected Corruption, got {err:?}"
         );
         assert!(store.is_poisoned());
-        assert_eq!(signer.call_count(), 1, "must not sign after bitrot");
+        assert_eq!(signer.call_count(), signed_before, "must not sign");
         assert_eq!(store.tree_size(), 1);
     }
 
@@ -1174,6 +1230,7 @@ mod tests {
         let mut store = open_log(&fs, &signer).expect("open");
         let entries: Vec<String> = (0..257).map(|i| format!("entry {i}")).collect();
         store.append_batch(&entries, 1).expect("append");
+        let signed_before = signer.call_count();
 
         let level_1 = "/log/public/tile/1/000.p/1";
         let mut tile = fs.get_file(level_1).expect("level-1 tile");
@@ -1183,7 +1240,7 @@ mod tests {
         let err = store.append_batch(&["one more"], 1).unwrap_err();
         assert!(matches!(err, StoreError::Corruption(_)), "{err}");
         assert!(store.is_poisoned());
-        assert_eq!(signer.call_count(), 1, "must not sign over a damaged tile");
+        assert_eq!(signer.call_count(), signed_before, "must not sign");
     }
 
     #[test]

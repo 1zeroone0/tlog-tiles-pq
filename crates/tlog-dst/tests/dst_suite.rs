@@ -377,6 +377,54 @@ fn run_exhaustive_boundary_real_hybrid(pre_size: u64, batch_len: usize, seed: u6
     crash_points
 }
 
+/// Crashes the creation of a log after every syscall, in every way. The next open must finish the job
+/// and never mistake the leftovers for a log that lost its checkpoint.
+#[test]
+fn exhaustive_crash_while_creating_a_log() {
+    let signer = RealHybridSigner::from_seed(ED_KEY_NAME, PQ_KEY_NAME, 1005);
+    let open = |disk: &SimDisk, timestamp| {
+        LogStore::open(
+            disk.clone(),
+            Sha256Oracle,
+            RealSignatureOracle,
+            signer.clone(),
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            timestamp,
+        )
+    };
+    let dry_disk = SimDisk::new(1005);
+    dry_disk.set_record_syscalls(true);
+    drop(open(&dry_disk, 100).expect("create"));
+    let trace = dry_disk.syscall_log();
+
+    // Once `open` returns, no power failure can make the log look new again.
+    let signed = dry_disk.durable_files();
+    assert_eq!(
+        signed.keys().collect::<Vec<_>>(),
+        ["/log/public/checkpoint"]
+    );
+
+    let mut crash_points = 0;
+    for (k, event) in trace.iter().enumerate() {
+        for mode in all_crash_modes(event) {
+            let disk = SimDisk::new(1005);
+            disk.arm_crash_after_op(k, mode);
+            let _ = open(&disk, 100);
+            assert!(disk.did_crash());
+            disk.reboot();
+
+            let mut store = open(&disk, 101)
+                .unwrap_or_else(|e| panic!("after crash k={k} on {event:?}, mode={mode:?}: {e}"));
+            assert_eq!(store.tree_size(), 0);
+            store.append_batch(&[b"first"], 102).expect("append");
+            crash_points += 1;
+        }
+    }
+    eprintln!("[DST] exhaustive creation crash points: {crash_points}");
+    assert!(crash_points >= trace.len());
+}
+
 #[test]
 fn exhaustive_crash_255_to_257_real_hybrid() {
     // Two entries in two bundles: the only outcome a one-entry batch cannot show is half a batch.
@@ -874,6 +922,16 @@ fn foil_2_skipped_dir_fsync_is_killed() {
     let vkeys = mock.required_vkeys().to_vec();
     let mut rec = RecordingSigner::new(mock.clone(), history.clone());
 
+    LogStore::open(
+        disk.clone(),
+        Sha256Oracle,
+        FastMockVerifier,
+        &mut rec,
+        ROOT_DIR,
+        ORIGIN.to_vec(),
+        1_700_000_000,
+    )
+    .expect("create the log");
     let entry = b"foil-2-acknowledged-entry";
     append_foil_skipped_dir_fsync(&mut disk, &mut rec, entry, 1_700_000_001)
         .expect("foil 2 appears to succeed before power loss");
@@ -881,7 +939,7 @@ fn foil_2_skipped_dir_fsync_is_killed() {
     // Power loss strikes: unsynced directory renames vanish!
     disk.crash_now(CrashMode::PowerLoss(UnsyncedDataLossMode::DropToDurable));
 
-    // Reopen succeeds at tree_size=0 (everything vanished!), so the oracle MUST kill it!
+    // Reopen succeeds at tree_size=0 (the append vanished!), so the oracle MUST kill it!
     let reopened = LogStore::open(
         disk.clone(),
         Sha256Oracle,
@@ -1077,10 +1135,11 @@ fn foil_4_rollback_recovery_is_killed() {
         assert!(disk.did_crash());
     }
     disk.reboot();
+    let signed_sizes = || -> Vec<u64> { history.records().iter().map(|r| r.tree_size).collect() };
     assert_eq!(
-        history.len(),
-        1,
-        "RecordingSigner MUST have recorded (1, root_A) before crash"
+        signed_sizes(),
+        [0, 1],
+        "signed (1, root_A) before the crash"
     );
 
     // Step 3: Run buggy rollback recovery which deletes bundle-A and signs conflicting entry-B!
@@ -1091,11 +1150,7 @@ fn foil_4_rollback_recovery_is_killed() {
         b"entry-B-CONFLICTING",
         1_700_000_010,
     );
-    assert_eq!(
-        history.len(),
-        2,
-        "two conflicting tree_size=1 checkpoints signed"
-    );
+    assert_eq!(signed_sizes(), [0, 1, 1], "signed two trees of size 1");
 
     // Step 4: Signer-history oracle MUST kill this equivocation with RootMismatchAtEqualSize!
     let oracle_err = check_signer_history_oracle(
@@ -2363,7 +2418,7 @@ fn recovery_refuses_to_sign_with_an_earlier_clock() {
     signer.inject_fault(SignerFault::ReturnError);
     store.append_batch(&[b"b"], 101).expect_err("signer fails");
     drop(store);
-    assert_eq!(history.len(), 1);
+    let signed_before = history.len();
 
     // Finishing that append needs a signature, so an earlier clock is refused and signs nothing.
     assert_eq!(
@@ -2373,7 +2428,7 @@ fn recovery_refuses_to_sign_with_an_earlier_clock() {
             given: 99
         })
     );
-    assert_eq!(history.len(), 1);
+    assert_eq!(history.len(), signed_before);
 
     let store = open_at(101).expect("recover once the clock is right");
     assert_eq!((store.tree_size(), store.last_timestamp()), (2, 101));
@@ -2381,7 +2436,7 @@ fn recovery_refuses_to_sign_with_an_earlier_clock() {
 
     // With nothing to finish, nothing is signed, so the clock does not matter.
     assert_eq!(open_at(1).expect("clean reopen").last_timestamp(), 101);
-    assert_eq!(history.len(), 2);
+    assert_eq!(history.len(), signed_before + 1);
 }
 
 #[test]
@@ -2553,7 +2608,7 @@ where
     for step in 0..total_ops {
         // Choose batch size: mostly small (1..=6), occasionally larger to cross 256-entry tile boundary!
         let batch_len = if (step == 2 || step == 5) && seed.is_multiple_of(4) {
-            257 // force full tile + L1 partial transition in 1/16 of seeds!
+            257 // Fill a tile, and so start a level-1 tile, in a quarter of the seeds.
         } else if rng.gen_ratio(1, 6) {
             16 + rng.next_usize(32)
         } else {
@@ -2854,34 +2909,31 @@ where
             }
         }
 
-        // Advance external WitnessState on every non-empty state!
-        if let Some(cp_bytes) = store.checkpoint_bytes() {
-            let vc = VerifiedTlogCore::verify_checkpoint_note(
+        // An outside witness must accept every state, including an empty log.
+        let vc = VerifiedTlogCore::verify_checkpoint_note(
+            &Sha256Oracle,
+            &verifier,
+            store.checkpoint_bytes(),
+            ORIGIN,
+            &vkeys,
+        )
+        .expect("verify latest checkpoint");
+        let proof = if witness.last_tree_size() == 0 {
+            Vec::new()
+        } else {
+            build_consistency_proof_from_tiles(
+                &disk.reader_view(),
                 &Sha256Oracle,
-                &verifier,
-                cp_bytes,
-                ORIGIN,
-                &vkeys,
+                PUBLIC_DIR,
+                witness.last_tree_size(),
+                vc.tree_size(),
+                witness.last_root_hash(),
+                vc.root_hash(),
             )
-            .expect("verify latest checkpoint");
-            if witness.last_tree_size() == 0 {
-                VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &vc, &[])
-                    .expect("witness init advance");
-            } else {
-                let cons = build_consistency_proof_from_tiles(
-                    &disk.reader_view(),
-                    &Sha256Oracle,
-                    PUBLIC_DIR,
-                    witness.last_tree_size(),
-                    vc.tree_size(),
-                    witness.last_root_hash(),
-                    vc.root_hash(),
-                )
-                .expect("tile consistency for witness");
-                VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &vc, &cons)
-                    .expect("witness advance");
-            }
-        }
+            .expect("tile consistency for witness")
+        };
+        VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &vc, &proof)
+            .expect("witness advance");
     }
 
     let final_size = store.tree_size();
