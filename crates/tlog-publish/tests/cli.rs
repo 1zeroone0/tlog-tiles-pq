@@ -1,10 +1,10 @@
 //! The command-line tool, and a witness that it reaches over HTTP.
 //!
-//! The same scenario runs twice: with [`LocalWitness`] behind a small server, and with the reference
-//! witness, `litewitness`. The second needs Go and downloads: `cargo test -p tlog-publish -- --ignored`.
+//! The same scenario runs twice: with [`LocalWitness`] behind a small server, and with `litewitness`,
+//! which is written in Go. The second needs downloads: `cargo test -p tlog-publish -- --ignored`.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -124,6 +124,27 @@ fn listen() -> (TcpListener, String) {
     (listener, address)
 }
 
+/// The body of a request, or nothing if the client was killed before it had sent all of it.
+fn read_request(stream: &mut impl BufRead) -> Option<String> {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if stream.read_line(&mut head).ok()? == 0 {
+            return None;
+        }
+    }
+    assert!(
+        head.starts_with("POST /w/add-checkpoint HTTP/1.1\r\n"),
+        "{head}"
+    );
+    let head = head.to_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "));
+    let mut body = vec![0; length.and_then(|n| n.parse().ok()).expect("length")];
+    stream.read_exact(&mut body).ok()?;
+    Some(String::from_utf8(body).expect("UTF-8"))
+}
+
 /// Answers each request with the status and the reply that `answer` picks for its body.
 fn serve(
     listener: TcpListener,
@@ -132,22 +153,10 @@ fn serve(
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = BufReader::new(stream.expect("connection"));
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                stream.read_line(&mut head).expect("header");
-            }
-            assert!(
-                head.starts_with("POST /w/add-checkpoint HTTP/1.1\r\n"),
-                "{head}"
-            );
-            let head = head.to_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "));
-            let mut body = vec![0; length.and_then(|n| n.parse().ok()).expect("length")];
-            stream.read_exact(&mut body).expect("body");
-
-            let (status, reply) = answer(std::str::from_utf8(&body).expect("UTF-8"));
+            let Some(request) = read_request(&mut stream) else {
+                continue;
+            };
+            let (status, reply) = answer(&request);
             let length = reply.len();
             let head =
                 format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close");
@@ -270,6 +279,17 @@ fn a_dead_link_in_place_of_the_proof_is_noticed_before_logging() {
 fn a_killed_command_can_be_run_again() {
     let dir = temp_dir();
     let policy = new_log_with_witness(dir.path(), |_| None);
+
+    // Few kills below hit the moment between connecting and sending the whole request, and the
+    // witness must get over those too.
+    let url = policy.witnesses()[0].url.as_deref().expect("URL");
+    let address = url.split('/').nth(2).expect("address");
+    let head = "POST /w/add-checkpoint HTTP/1.1\r\nContent-Length: 100\r\n\r\n";
+    for sent in ["", &head[..40], head] {
+        let mut client = TcpStream::connect(address).expect("connect");
+        client.write_all(sent.as_bytes()).expect("send");
+    }
+
     let kills = 40;
     let mut whole_run = Duration::ZERO;
     for index in 0..kills + 2 {
@@ -398,7 +418,7 @@ fn wait_until(what: &str, ready: impl Fn() -> bool) {
     panic!("{what} did not start within 30 seconds");
 }
 
-/// Asks the reference implementation whether the proof of `document` is valid for `entry`.
+/// Asks Go's `torchwood` whether the proof of `document` is valid for `entry`.
 fn go_verify(dir: &Path, document: &str, entry: &[u8]) -> Output {
     let mut go = Command::new("go")
         .args([
@@ -423,7 +443,7 @@ fn go_verify(dir: &Path, document: &str, entry: &[u8]) -> Output {
 }
 
 #[test]
-#[ignore = "needs Go 1.27+, and downloads the reference witness"]
+#[ignore = "needs Go 1.27+, and downloads litewitness"]
 fn publishes_with_litewitness_and_go_accepts_the_proofs() {
     let dir = temp_dir();
     let mut install = Command::new("go");

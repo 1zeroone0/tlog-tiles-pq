@@ -97,3 +97,7 @@ Bugs by what found them. Each reviewer was an Opus 5.6 agent that had not seen t
 - **Log blocked until 2099:** one run with a wrong clock made the store refuse every earlier time. The clocks of the witnesses are compared first now.
 - **Entry hidden by a flipped bit:** the search for an existing entry trusted the tiles, so the entry was logged twice. The search must give the signed root now.
 - **3.1 GB for a 0.5 MB policy:** each group copied the keys of its members.
+
+**Repeating the tests**
+
+- **Test that failed in 16 of 200 runs:** a client killed between connecting and sending its request left the test's own witness in an endless loop. The tool was right to give up after 30 seconds.
