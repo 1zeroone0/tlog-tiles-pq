@@ -821,8 +821,9 @@ proof fn lemma_dec_val_prefix_mono(s: Seq<u8>, k: int)
     }
 }
 
+/// Decodes a canonical decimal: no sign, no leading zeros, no overflow.
 #[allow(clippy::manual_range_contains)]
-fn decode_dec_u64(s: &[u8]) -> (out: Result<u64, NoteError>)
+pub fn decode_dec_u64(s: &[u8]) -> (out: Result<u64, NoteError>)
     ensures
         match out {
             Ok(n) => s@ == spec_dec_nat(n as nat),
@@ -1256,8 +1257,9 @@ fn b64_decode_quad_into(
     }
 }
 
+/// Decodes canonical standard base64 with padding.
 #[allow(clippy::manual_is_multiple_of)]
-fn b64_decode(s: &[u8]) -> (out: Result<Vec<u8>, NoteError>)
+pub fn b64_decode(s: &[u8]) -> (out: Result<Vec<u8>, NoteError>)
     ensures
         match out {
             Ok(raw) => s@ == spec_b64_encode(raw@),

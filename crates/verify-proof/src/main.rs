@@ -20,6 +20,9 @@ use tlog_store::{
     audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
     read_at_most, RealFs,
 };
+use verify_proof::{
+    commitment_entry, hex, proof_path, verify_result, Policy, TlogProof, MAX_PROOF_FILE_BYTES,
+};
 
 const USAGE: &str = "\
 Usage:
@@ -27,10 +30,13 @@ Usage:
   verify-proof inclusion   --origin <origin> --vkey <vkey>... --checkpoint <file> --tiles <dir> --index <u64> --entry <file>
   verify-proof consistency --origin <origin> --vkey <vkey>... --old <checkpoint> --new <checkpoint> --tiles <dir>
   verify-proof audit-dir   --origin <origin> --vkey <vkey>... --log-dir <dir>
+  verify-proof commitment  --origin <origin> --vkey <vkey>... --witness <vkey>... --commitment <file>
+  verify-proof result      --origin <origin> --vkey <vkey>... --witness <vkey>... --commitment <file> --result <file>
   verify-proof --help | -h
 
 Notes:
-  --vkey may be repeated multiple times (at least one required).
+  --vkey and --witness may be repeated. Every key given must have signed.
+  commitment and result read the proof of each document from <file>.tlog-proof.
   Exit 0 = verified, 1 = verification/I/O error, 2 = CLI usage error.";
 
 enum CliError {
@@ -81,6 +87,8 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "inclusion" => cmd_inclusion(rest),
         "consistency" => cmd_consistency(rest),
         "audit-dir" => cmd_audit_dir(rest),
+        "commitment" => cmd_commitment(rest),
+        "result" => cmd_result(rest),
         other => Err(CliError::Usage(format!("unknown subcommand '{other}'"))),
     }
 }
@@ -174,16 +182,6 @@ fn load_checkpoint(
     Ok(verified)
 }
 
-fn hex_hash(hash: Hash32) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(hash.0.len() * 2);
-    for byte in hash.0 {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
 fn resolve_tiles_dir(tiles_dir: &str) -> Result<String, CliError> {
     let base = Path::new(tiles_dir);
     if base.join("tile").is_dir() {
@@ -229,7 +227,7 @@ fn cmd_checkpoint(args: &[String]) -> Result<(), CliError> {
     let verified = load_checkpoint(checkpoint, "checkpoint", origin, &vkeys)?;
 
     let origin = String::from_utf8_lossy(verified.origin());
-    let root_hex = hex_hash(verified.root_hash());
+    let root_hex = hex(verified.root_hash());
     let min_ts = match verified.min_cosig_timestamp() {
         Some(ts) => ts.to_string(),
         None => "none".to_string(),
@@ -377,6 +375,74 @@ fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
         summary.tree_size,
         summary.hash_tiles_checked,
         summary.entry_bundles_checked
+    );
+    Ok(())
+}
+
+fn load_policy(flags: &Flags) -> Result<Policy, CliError> {
+    let origin = flags.one("--origin")?;
+    let (log_keys, witness_keys) = (flags.all("--vkey")?, flags.all("--witness")?);
+    let (log_keys, witness_keys) = (parse_vkeys(&log_keys)?, parse_vkeys(&witness_keys)?);
+    Policy::new(origin.as_bytes(), log_keys, witness_keys)
+        .map_err(|e| CliError::Verify(e.to_string()))
+}
+
+/// Hashes a document and reads the proof file next to it.
+fn load_document(path: &str) -> Result<(Hash32, TlogProof), CliError> {
+    let hash = File::open(path)
+        .and_then(Sha256Oracle::digest_reader)
+        .map_err(|e| CliError::Verify(format!("failed to read '{path}': {e}")))?;
+    let proof_path = proof_path(Path::new(path)).display().to_string();
+    let proof = TlogProof::parse(&read_bytes(&proof_path, "proof", MAX_PROOF_FILE_BYTES)?)
+        .map_err(|e| CliError::Verify(format!("'{proof_path}': {e}")))?;
+    Ok((hash, proof))
+}
+
+fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
+    let flags = Flags::parse(args, &["--origin", "--vkey", "--witness", "--commitment"])?;
+    let commitment = flags.one("--commitment")?;
+    let policy = load_policy(&flags)?;
+
+    let (hash, proof) = load_document(commitment)?;
+    let logged = proof
+        .verify(&policy, &commitment_entry(hash))
+        .map_err(|e| CliError::Verify(format!("commitment '{commitment}': {e}")))?;
+    println!(
+        "OK commitment index={} tree_size={} witnessed_at={}",
+        logged.index, logged.tree_size, logged.witnessed_at
+    );
+    Ok(())
+}
+
+fn cmd_result(args: &[String]) -> Result<(), CliError> {
+    let flags = Flags::parse(
+        args,
+        &[
+            "--origin",
+            "--vkey",
+            "--witness",
+            "--commitment",
+            "--result",
+        ],
+    )?;
+    let (commitment, result) = (flags.one("--commitment")?, flags.one("--result")?);
+    let policy = load_policy(&flags)?;
+
+    let (commitment_hash, commitment_proof) = load_document(commitment)?;
+    let (result_hash, result_proof) = load_document(result)?;
+    // On its own first, so that an error names the right document.
+    commitment_proof
+        .verify(&policy, &commitment_entry(commitment_hash))
+        .map_err(|e| CliError::Verify(format!("commitment '{commitment}': {e}")))?;
+    let (before, after) = verify_result(
+        &policy,
+        (commitment_hash, &commitment_proof),
+        (result_hash, &result_proof),
+    )
+    .map_err(|e| CliError::Verify(format!("result '{result}': {e}")))?;
+    println!(
+        "OK result index={} tree_size={} witnessed_at={} commitment_index={} commitment_witnessed_at={}",
+        after.index, after.tree_size, after.witnessed_at, before.index, before.witnessed_at
     );
     Ok(())
 }

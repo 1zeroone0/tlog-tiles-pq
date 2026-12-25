@@ -21,6 +21,7 @@
 //! For that, use [`MlDsa44Key::sign_raw_with_seed`].
 
 use std::fmt;
+use std::io;
 
 use fips204::ml_dsa_44;
 use fips204::traits::{
@@ -30,7 +31,7 @@ use sha2::{Digest, Sha256};
 use tlog_core::contract::{HashOracle, NoteError, PolicyAndWitnessContract, SignatureOracle};
 use tlog_core::spec::{
     Hash32, KeyId, SignatureType, VerifiedCheckpoint, VerifierKey, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN, HASH_LEN, KEY_ID_LEN, MAX_SIGNATURES, ML_DSA_44_COSIG_PAYLOAD_LEN,
+    ED25519_SIGNATURE_LEN, KEY_ID_LEN, MAX_SIGNATURES, ML_DSA_44_COSIG_PAYLOAD_LEN,
     ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, SIGNATURE_LINE_PREFIX, SIG_TYPE_ED25519,
     SIG_TYPE_ML_DSA_44_CHECKPOINT_COSIG,
 };
@@ -88,10 +89,14 @@ impl Sha256Oracle {
     /// Computes the SHA-256 digest of `data`.
     #[must_use]
     pub fn digest(data: &[u8]) -> Hash32 {
-        let out = Sha256::digest(data);
-        let mut bytes = [0u8; HASH_LEN];
-        bytes.copy_from_slice(&out);
-        Hash32(bytes)
+        Hash32(Sha256::digest(data).into())
+    }
+
+    /// Computes the SHA-256 digest of everything `reader` yields, without holding it in memory.
+    pub fn digest_reader(mut reader: impl io::Read) -> io::Result<Hash32> {
+        let mut hasher = Sha256::new();
+        io::copy(&mut reader, &mut hasher)?;
+        Ok(Hash32(hasher.finalize().into()))
     }
 }
 
@@ -182,7 +187,8 @@ pub fn compute_key_id(key_name: &[u8], sig_type: SignatureType, public_key: &[u8
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encodes `bytes` using canonical RFC 4648 §4 standard Base64 with `=` padding.
-fn encode_base64_bytes(bytes: &[u8]) -> Vec<u8> {
+#[must_use]
+pub fn encode_base64_bytes(bytes: &[u8]) -> Vec<u8> {
     let out_len = bytes.len().div_ceil(3) * 4;
     let mut out = Vec::with_capacity(out_len);
     let (chunks, remainder) = bytes.as_chunks::<3>();
@@ -215,6 +221,20 @@ fn encode_base64_bytes(bytes: &[u8]) -> Vec<u8> {
         _ => unreachable!(),
     }
     out
+}
+
+/// Formats one signed-note signature line: `— <name> <base64(key ID || payload)>` and a newline.
+#[must_use]
+pub fn signature_line(key: &VerifierKey, payload: &[u8]) -> Vec<u8> {
+    let id_and_payload = [&key.key_id.0[..], payload].concat();
+    [
+        &SIGNATURE_LINE_PREFIX[..],
+        &key.key_name,
+        b" ",
+        &encode_base64_bytes(&id_and_payload),
+        b"\n",
+    ]
+    .concat()
 }
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -590,16 +610,7 @@ impl HybridCheckpointSigner {
                 }
             };
 
-            let mut id_and_payload = Vec::with_capacity(KEY_ID_LEN + payload.len());
-            id_and_payload.extend_from_slice(&vk.key_id.0);
-            id_and_payload.extend_from_slice(&payload);
-            let sig_b64 = encode_base64_bytes(&id_and_payload);
-
-            note.extend_from_slice(&SIGNATURE_LINE_PREFIX);
-            note.extend_from_slice(&vk.key_name);
-            note.push(b' ');
-            note.extend_from_slice(&sig_b64);
-            note.push(b'\n');
+            note.extend_from_slice(&signature_line(vk, &payload));
         }
 
         let required_vkeys = self.verifier_keys();
