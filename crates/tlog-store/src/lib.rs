@@ -823,7 +823,7 @@ mod tests {
             "/log/public/tile/entries/000.p/2",
             bundle(&["plan", "result: PASS"]),
         );
-        assert_refused(&fs, "disagrees with level-0 hash tile");
+        assert_refused(&fs, "does not match the level-0 tile");
 
         // Same at an exact multiple of 256, where the last bundle is a full one.
         let full: Vec<String> = (0..256).map(|i| format!("entry-{i}")).collect();
@@ -831,7 +831,7 @@ mod tests {
         let (fs, _) = closed_log(&MockSigner::new(), &[&full]);
         full[7] = "edited";
         fs.put_file("/log/public/tile/entries/000", bundle(&full));
-        assert_refused(&fs, "disagrees with level-0 hash tile");
+        assert_refused(&fs, "does not match the level-0 tile");
     }
 
     #[test]

@@ -21,7 +21,6 @@ use tlog_core::spec::{
 use tlog_core::VerifiedTlogCore;
 
 use crate::fs::{join_path, parent_dir, trim_trailing_slashes, FsError, StoreFs};
-use crate::proofs::verify_entry_bundle_against_l0_tile;
 
 /// Errors produced by [`LogStore`], proof builders, and offline auditors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,12 +283,13 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         if base_size > 0 {
             let index = (base_size - 1) / TILE_WIDTH as u64;
             let width = base_size - index * TILE_WIDTH as u64;
-            verify_entry_bundle_against_l0_tile(
+            read_bundle(
                 &fs,
                 &hasher,
                 &public_dir,
                 index,
-                partial_width(width as usize),
+                width as usize,
+                width as usize,
             )?;
         }
 
@@ -368,7 +368,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
 
         let committed = self
             .write_entry_bundles(entries, start_index)
-            .and_then(|completed| self.commit(&leaf_hashes, &completed, timestamp_unix_s));
+            .and_then(|filled| self.commit(&leaf_hashes, &filled, timestamp_unix_s));
         match committed {
             Ok(checkpoint_bytes) => Ok(BatchReceipt {
                 start_index,
@@ -474,10 +474,10 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
     fn commit(
         &mut self,
         leaf_hashes: &[Hash32],
-        completed_bundles: &[u64],
+        filled_bundles: &[u64],
         timestamp_unix_s: u64,
     ) -> Result<Vec<u8>, StoreError> {
-        let completed_tiles = self.write_hash_tiles(self.tree_size(), leaf_hashes)?;
+        let filled_tiles = self.write_hash_tiles(self.tree_size(), leaf_hashes)?;
 
         // The proven code computes the root from the leaf hashes alone. The tiles were written by
         // code that is only tested, so read them back: they must hash to the same root.
@@ -502,7 +502,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         self.checkpoint_bytes = Some(checkpoint_bytes.clone());
         self.last_timestamp = timestamp_unix_s;
 
-        self.cleanup_superseded_partials(completed_bundles, &completed_tiles);
+        self.cleanup_superseded_partials(filled_bundles, &filled_tiles);
         Ok(checkpoint_bytes)
     }
 
@@ -518,205 +518,138 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         let base_size = self.tree_size();
         let tile_w = TILE_WIDTH as u64;
         let mut new_leaf_hashes = Vec::new();
-        let mut completed_bundles = Vec::new();
+        let mut filled = Vec::new();
 
         let mut next = base_size;
         while next < entries_size {
             let index = next / tile_w;
             let start = index * tile_w;
             let width = (entries_size - start).min(tile_w) as usize;
-            let rel = encode_tile_path_str(entry_bundle(index, partial_width(width)))?;
-            let raw = self
-                .fs
-                .read_file(&join_path(&self.public_dir, &rel), MAX_BUNDLE_BYTES)?;
-            let mut hashes = Vec::with_capacity(width);
-            for entry in VerifiedTlogCore::decode_entry_bundle(&raw, width)? {
-                hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, &entry)?);
-            }
-
             // If the checkpoint was lost, tiles are the only record of what it covered. Matching
             // them is what stops an entry edited since then from being signed as if it were new.
             let hashed = hashed_size.saturating_sub(start).min(width as u64) as usize;
-            if hashed > 0 {
-                let tile =
-                    read_hash_tile(&self.fs, &self.public_dir, 0, index, partial_width(hashed))?;
-                if hashes[..hashed] != tile {
-                    return Err(StoreError::Corruption(format!(
-                        "entry bundle '{rel}' does not match the level-0 tile that covers it"
-                    )));
-                }
-            }
+            let (entries, hashes) = read_bundle(
+                &self.fs,
+                &self.hasher,
+                &self.public_dir,
+                index,
+                width,
+                hashed,
+            )?;
 
             // Write the same bytes again. A process killed between rename and directory sync leaves
             // a bundle that is visible now but would vanish if the power failed after signing.
-            self.write_public_object_atomic(&rel, &raw)?;
+            self.write_bundle(index, &entries)?;
 
             if width == TILE_WIDTH {
-                completed_bundles.push(index);
+                filled.push(index);
             }
             new_leaf_hashes.extend_from_slice(&hashes[(next - start) as usize..]);
             next = start + width as u64;
         }
 
-        self.commit(&new_leaf_hashes, &completed_bundles, timestamp_unix_s)?;
+        self.commit(&new_leaf_hashes, &filled, timestamp_unix_s)?;
         Ok(())
     }
 
-    /// Step 1: Write all extended/new partial and full entry bundles in ascending index order.
-    /// Returns the indices of bundles that transitioned from partial to full in this batch.
+    /// Adds `entries` after the first `old_size`, one bundle at a time in order. Returns the indices
+    /// of the bundles this filled.
+    ///
+    /// Each bundle is durable before the next one is written, so a crash keeps a prefix.
     fn write_entry_bundles<E: AsRef<[u8]>>(
         &mut self,
         entries: &[E],
         old_size: u64,
     ) -> Result<Vec<u64>, StoreError> {
-        let mut completed_bundles = Vec::new();
-        let mut bundle_idx = old_size / (TILE_WIDTH as u64);
-        let old_rem = (old_size % (TILE_WIDTH as u64)) as usize;
-        let mut cursor = 0usize;
-
-        if old_rem > 0 {
-            let existing_rel = encode_tile_path_str(TilePath::EntryBundle {
-                index: bundle_idx,
-                partial_width: Some(old_rem as u8),
-            })?;
-            let existing_raw = self.fs.read_file(
-                &join_path(&self.public_dir, &existing_rel),
-                MAX_BUNDLE_BYTES,
-            )?;
-            let mut bundle_entries = VerifiedTlogCore::decode_entry_bundle(&existing_raw, old_rem)?;
-            let expected_hashes = read_hash_tile(
+        let mut index = old_size / TILE_WIDTH as u64;
+        let width = (old_size % TILE_WIDTH as u64) as usize;
+        let mut bundle = Vec::new();
+        if width > 0 {
+            (bundle, _) = read_bundle(
                 &self.fs,
+                &self.hasher,
                 &self.public_dir,
-                0,
-                bundle_idx,
-                Some(old_rem as u8),
+                index,
+                width,
+                width,
             )?;
-            verify_prefix_hashes(&self.hasher, &bundle_entries, &expected_hashes)?;
+        }
 
-            let take = (TILE_WIDTH - old_rem).min(entries.len());
-            for entry in &entries[..take] {
-                bundle_entries.push(entry.as_ref().to_vec());
+        let mut filled = Vec::new();
+        for entry in entries {
+            bundle.push(entry.as_ref().to_vec());
+            if bundle.len() == TILE_WIDTH {
+                self.write_bundle(index, &bundle)?;
+                filled.push(index);
+                index += 1;
+                bundle.clear();
             }
-
-            let new_w = bundle_entries.len();
-            let encoded = VerifiedTlogCore::encode_entry_bundle(&bundle_entries)?;
-            let partial_width = if new_w == TILE_WIDTH {
-                completed_bundles.push(bundle_idx);
-                None
-            } else {
-                Some(new_w as u8)
-            };
-            let rel = encode_tile_path_str(TilePath::EntryBundle {
-                index: bundle_idx,
-                partial_width,
-            })?;
-            self.write_public_object_atomic(&rel, &encoded)?;
-
-            cursor += take;
-            bundle_idx += 1;
         }
-
-        while cursor < entries.len() {
-            let take = TILE_WIDTH.min(entries.len() - cursor);
-            let bundle_entries: Vec<Vec<u8>> = entries[cursor..cursor + take]
-                .iter()
-                .map(|e| e.as_ref().to_vec())
-                .collect();
-            let encoded = VerifiedTlogCore::encode_entry_bundle(&bundle_entries)?;
-            let partial_width = if take == TILE_WIDTH {
-                None
-            } else {
-                Some(take as u8)
-            };
-            let rel = encode_tile_path_str(TilePath::EntryBundle {
-                index: bundle_idx,
-                partial_width,
-            })?;
-            self.write_public_object_atomic(&rel, &encoded)?;
-
-            cursor += take;
-            bundle_idx += 1;
+        if !bundle.is_empty() {
+            self.write_bundle(index, &bundle)?;
         }
-
-        Ok(completed_bundles)
+        Ok(filled)
     }
 
-    /// Step 2: Compute and durably write all affected level `0..=7` full and partial hash tiles.
-    /// Returns `(level, tile_idx)` pairs that transitioned from partial to full in this batch.
+    /// Adds the leaf hashes of new entries to the level-0 tiles. Each tile that fills up adds one
+    /// hash, the root of its 256, to the level above. Returns the `(level, index)` of filled tiles.
     fn write_hash_tiles(
         &mut self,
         old_size: u64,
-        new_leaf_hashes: &[Hash32],
+        leaf_hashes: &[Hash32],
     ) -> Result<Vec<(u8, u64)>, StoreError> {
-        let mut completed_tiles = Vec::new();
-        let mut to_append: Vec<Hash32> = new_leaf_hashes.to_vec();
-
+        let mut filled = Vec::new();
+        let mut hashes = leaf_hashes.to_vec();
         for level in 0..=MAX_TILE_LEVEL_U64 {
-            if to_append.is_empty() {
+            if hashes.is_empty() {
                 break;
             }
             let old_count = old_size >> (8 * u32::from(level));
-            let mut tile_idx = old_count / (TILE_WIDTH as u64);
-            let old_rem = (old_count % (TILE_WIDTH as u64)) as usize;
-            let mut cursor = 0usize;
-            let mut next_level_hashes = Vec::new();
-
-            if old_rem > 0 {
-                let mut tile_hashes = read_hash_tile(
+            let mut index = old_count / TILE_WIDTH as u64;
+            let width = (old_count % TILE_WIDTH as u64) as usize;
+            let mut tile = Vec::new();
+            if width > 0 {
+                tile = read_hash_tile(
                     &self.fs,
                     &self.public_dir,
                     level,
-                    tile_idx,
-                    Some(old_rem as u8),
+                    index,
+                    partial_width(width),
                 )?;
-                let take = (TILE_WIDTH - old_rem).min(to_append.len());
-                tile_hashes.extend_from_slice(&to_append[..take]);
-
-                let new_w = tile_hashes.len();
-                let raw = serialize_hash_tile(&tile_hashes);
-                let partial_width = if new_w == TILE_WIDTH {
-                    completed_tiles.push((level, tile_idx));
-                    next_level_hashes.push(balanced_root(&self.hasher, &tile_hashes)?);
-                    None
-                } else {
-                    Some(new_w as u8)
-                };
-                let rel = encode_tile_path_str(TilePath::HashTile {
-                    level,
-                    index: tile_idx,
-                    partial_width,
-                })?;
-                self.write_public_object_atomic(&rel, &raw)?;
-
-                cursor += take;
-                tile_idx += 1;
             }
 
-            while cursor < to_append.len() {
-                let take = TILE_WIDTH.min(to_append.len() - cursor);
-                let slice = &to_append[cursor..cursor + take];
-                let raw = serialize_hash_tile(slice);
-                let partial_width = if take == TILE_WIDTH {
-                    next_level_hashes.push(balanced_root(&self.hasher, slice)?);
-                    None
-                } else {
-                    Some(take as u8)
-                };
-                let rel = encode_tile_path_str(TilePath::HashTile {
-                    level,
-                    index: tile_idx,
-                    partial_width,
-                })?;
-                self.write_public_object_atomic(&rel, &raw)?;
-
-                cursor += take;
-                tile_idx += 1;
+            let mut hashes_above = Vec::new();
+            for hash in hashes {
+                tile.push(hash);
+                if tile.len() == TILE_WIDTH {
+                    self.write_tile(level, index, &tile)?;
+                    hashes_above.push(balanced_root(&self.hasher, &tile)?);
+                    filled.push((level, index));
+                    index += 1;
+                    tile.clear();
+                }
             }
-
-            to_append = next_level_hashes;
+            if !tile.is_empty() {
+                self.write_tile(level, index, &tile)?;
+            }
+            hashes = hashes_above;
         }
+        Ok(filled)
+    }
 
-        Ok(completed_tiles)
+    fn write_bundle(&mut self, index: u64, entries: &[Vec<u8>]) -> Result<(), StoreError> {
+        let path = entry_bundle(index, partial_width(entries.len()));
+        let data = VerifiedTlogCore::encode_entry_bundle(entries)?;
+        self.write_public_object_atomic(&encode_tile_path_str(path)?, &data)
+    }
+
+    fn write_tile(&mut self, level: u8, index: u64, hashes: &[Hash32]) -> Result<(), StoreError> {
+        let path = TilePath::HashTile {
+            level,
+            index,
+            partial_width: partial_width(hashes.len()),
+        };
+        self.write_public_object_atomic(&encode_tile_path_str(path)?, &serialize_hash_tile(hashes))
     }
 
     /// Steps 4 & 5: Sign checkpoint, self-verify via `VerifiedTlogCore::verify_checkpoint_note`,
@@ -793,17 +726,13 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         Ok(())
     }
 
-    /// Step 6 best-effort GC: remove superseded partial files strictly covered by a now-durable
-    /// full bundle/tile AND the already-durable checkpoint. Failures here never fail a committed batch.
-    fn cleanup_superseded_partials(
-        &mut self,
-        completed_bundles: &[u64],
-        completed_tiles: &[(u8, u64)],
-    ) {
-        for &index in completed_bundles {
+    /// Removes the partial files that full ones have replaced. This runs only once the checkpoint is
+    /// durable. Failing to remove one is harmless, so errors are ignored.
+    fn cleanup_superseded_partials(&mut self, filled_bundles: &[u64], filled_tiles: &[(u8, u64)]) {
+        for &index in filled_bundles {
             self.remove_partials(entry_bundle(index, None));
         }
-        for &(level, index) in completed_tiles {
+        for &(level, index) in filled_tiles {
             self.remove_partials(TilePath::HashTile {
                 level,
                 index,
@@ -858,27 +787,33 @@ fn sync_dir_chain<F: StoreFs>(fs: &mut F, root: &str, rel_dir: &str) -> Result<(
     Ok(())
 }
 
-fn verify_prefix_hashes<H: HashOracle>(
+/// Reads bundle `index`, which holds `width` entries, and returns the entries and their leaf hashes.
+///
+/// The first `hashed` hashes must equal the level-0 tile that already covers those entries.
+pub(crate) fn read_bundle<F: StoreFs, H: HashOracle>(
+    fs: &F,
     hasher: &H,
-    entries: &[Vec<u8>],
-    expected_hashes: &[Hash32],
-) -> Result<(), StoreError> {
-    if entries.len() != expected_hashes.len() {
-        return Err(StoreError::Corruption(format!(
-            "entry bundle prefix length {} disagrees with committed tile width {}",
-            entries.len(),
-            expected_hashes.len()
-        )));
+    public_dir: &str,
+    index: u64,
+    width: usize,
+    hashed: usize,
+) -> Result<(Vec<Vec<u8>>, Vec<Hash32>), StoreError> {
+    let rel = encode_tile_path_str(entry_bundle(index, partial_width(width)))?;
+    let raw = fs.read_file(&join_path(public_dir, &rel), MAX_BUNDLE_BYTES)?;
+    let entries = VerifiedTlogCore::decode_entry_bundle(&raw, width)?;
+    let mut leaf_hashes = Vec::with_capacity(width);
+    for entry in &entries {
+        leaf_hashes.push(VerifiedTlogCore::leaf_hash(hasher, entry)?);
     }
-    for (i, (entry, expected)) in entries.iter().zip(expected_hashes.iter()).enumerate() {
-        let actual = VerifiedTlogCore::leaf_hash(hasher, entry)?;
-        if actual != *expected {
+    if hashed > 0 {
+        let tile = read_hash_tile(fs, public_dir, 0, index, partial_width(hashed))?;
+        if leaf_hashes[..hashed] != tile {
             return Err(StoreError::Corruption(format!(
-                "durable entry bundle disagrees with committed leaf hash at offset {i}"
+                "entry bundle '{rel}' does not match the level-0 tile that covers it"
             )));
         }
     }
-    Ok(())
+    Ok((entries, leaf_hashes))
 }
 
 /// Path of the entry bundle at `index`.

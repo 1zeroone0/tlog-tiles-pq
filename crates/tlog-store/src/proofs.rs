@@ -12,14 +12,13 @@ use tlog_core::contract::{
 };
 use tlog_core::frontier::VerifiedFrontier;
 use tlog_core::spec::{
-    Hash32, TilePath, VerifiedCheckpoint, VerifierKey, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
-    MAX_TILE_LEVEL_U64, TILE_WIDTH,
+    Hash32, VerifiedCheckpoint, VerifierKey, MAX_NOTE_BYTES, MAX_TILE_LEVEL_U64, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
 
 use crate::fs::{join_path, StoreFs};
 use crate::store::{
-    balanced_root, encode_tile_path_str, hash_node, lp2_u64, push_peaks, read_hash_tile, StoreError,
+    balanced_root, hash_node, lp2_u64, push_peaks, read_bundle, read_hash_tile, StoreError,
 };
 
 /// Result returned by [`audit_log_dir`] after end-to-end cryptographic verification.
@@ -133,14 +132,14 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
     let mut prev_full_roots = Vec::new();
 
     for tile_idx in 0..full_l0 {
-        let hashes = verify_entry_bundle_against_l0_tile(fs, hasher, public_dir, tile_idx, None)?;
+        let (_, hashes) = read_bundle(fs, hasher, public_dir, tile_idx, TILE_WIDTH, TILE_WIDTH)?;
         entry_bundles_checked += 1;
         hash_tiles_checked += 1;
         prev_full_roots.push(balanced_root(hasher, &hashes)?);
     }
     if partial_l0 > 0 {
-        let hashes =
-            verify_entry_bundle_against_l0_tile(fs, hasher, public_dir, full_l0, Some(partial_l0))?;
+        let width = usize::from(partial_l0);
+        let (_, hashes) = read_bundle(fs, hasher, public_dir, full_l0, width, width)?;
         entry_bundles_checked += 1;
         hash_tiles_checked += 1;
         right_edge_partials[0] = Some(hashes);
@@ -220,36 +219,6 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
         entry_bundles_checked,
         hash_tiles_checked,
     })
-}
-
-pub(crate) fn verify_entry_bundle_against_l0_tile<F: StoreFs, H: HashOracle>(
-    fs: &F,
-    hasher: &H,
-    public_dir: &str,
-    index: u64,
-    partial_width: Option<u8>,
-) -> Result<Vec<Hash32>, StoreError> {
-    let expected_count = match partial_width {
-        Some(w) => usize::from(w),
-        None => TILE_WIDTH,
-    };
-    let bundle_rel = encode_tile_path_str(TilePath::EntryBundle {
-        index,
-        partial_width,
-    })?;
-    let bundle_raw = fs.read_file(&join_path(public_dir, &bundle_rel), MAX_BUNDLE_BYTES)?;
-    let entries = VerifiedTlogCore::decode_entry_bundle(&bundle_raw, expected_count)?;
-    let tile_hashes = read_hash_tile(fs, public_dir, 0, index, partial_width)?;
-
-    for (i, (entry, tile_hash)) in entries.iter().zip(tile_hashes.iter()).enumerate() {
-        let leaf_hash = VerifiedTlogCore::leaf_hash(hasher, entry)?;
-        if leaf_hash != *tile_hash {
-            return Err(StoreError::Corruption(format!(
-                "entry bundle {index} entry {i} hash disagrees with level-0 hash tile"
-            )));
-        }
-    }
-    Ok(tile_hashes)
 }
 
 // ---------------------------------------------------------------------------
