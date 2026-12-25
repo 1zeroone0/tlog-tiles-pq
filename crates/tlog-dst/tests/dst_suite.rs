@@ -76,7 +76,7 @@ fn random_crash_mode(rng: &mut SeededRng) -> CrashMode {
     }
 }
 
-type CachedVerifiedCheckpoint = Rc<RefCell<Option<(Vec<u8>, u64)>>>;
+type CachedVerifiedCheckpoint = Rc<RefCell<Option<(Vec<u8>, u64, Hash32)>>>;
 
 fn attach_live_concurrent_reader<H, V>(
     disk: &SimDisk,
@@ -96,12 +96,12 @@ fn attach_live_concurrent_reader<H, V>(
     disk.set_observer(move |reader, op, path| {
         *checks_counter.borrow_mut() += 1;
         let cp_path = format!("{PUBLIC_DIR}/checkpoint");
-        let cp_unchanged_size = if !full_audit {
+        let cp_unchanged = if !full_audit {
             if let Ok(raw) = reader.read_file(&cp_path, MAX_NOTE_BYTES) {
                 let guard = last_verified_cp.borrow();
                 guard
                     .as_ref()
-                    .and_then(|(prev, sz)| if *prev == raw { Some(*sz) } else { None })
+                    .and_then(|(prev, sz, root)| (*prev == raw).then_some((*sz, *root)))
             } else {
                 None
             }
@@ -109,7 +109,7 @@ fn attach_live_concurrent_reader<H, V>(
             None
         };
 
-        if let Some(sz) = cp_unchanged_size {
+        if let Some((sz, root)) = cp_unchanged {
             // Still enforce no staging/.tmp leakage AND live tile inclusion on every syscall!
             for p in reader.list_all_files_under(PUBLIC_DIR).keys() {
                 if p.ends_with(".tmp") || p.contains("/staging/") {
@@ -117,11 +117,11 @@ fn attach_live_concurrent_reader<H, V>(
                 }
             }
             if sz > 0 {
-                build_inclusion_proof_from_tiles(reader, &hasher, PUBLIC_DIR, sz, 0)
+                build_inclusion_proof_from_tiles(reader, &hasher, PUBLIC_DIR, sz, root, 0)
                     .unwrap_or_else(|e| {
                         panic!("concurrent reader inclusion(0, {sz}) after {op:?} on '{path}': {e}")
                     });
-                build_inclusion_proof_from_tiles(reader, &hasher, PUBLIC_DIR, sz, sz - 1)
+                build_inclusion_proof_from_tiles(reader, &hasher, PUBLIC_DIR, sz, root, sz - 1)
                     .unwrap_or_else(|e| {
                         panic!(
                             "concurrent reader inclusion({}, {sz}) after {op:?} on '{path}': {e}",
@@ -142,7 +142,7 @@ fn attach_live_concurrent_reader<H, V>(
                 if let Ok(vc) = VerifiedTlogCore::verify_checkpoint_note(
                     &hasher, &verifier, &raw, ORIGIN, &vkeys,
                 ) {
-                    *last_verified_cp.borrow_mut() = Some((raw, vc.tree_size()));
+                    *last_verified_cp.borrow_mut() = Some((raw, vc.tree_size(), vc.root_hash()));
                 }
             }
         }
@@ -639,6 +639,7 @@ fn exhaustive_crash_65535_to_65536_fast_signer() {
                     &FastHasher,
                     PUBLIC_DIR,
                     65_536,
+                    root_65536,
                     65_535,
                 )
                 .expect("inclusion 65535");
@@ -662,6 +663,7 @@ fn exhaustive_crash_65535_to_65536_fast_signer() {
                     &FastHasher,
                     PUBLIC_DIR,
                     rec_size,
+                    rec_root,
                     idx,
                 )
                 .expect("inclusion");
@@ -3190,6 +3192,7 @@ fn differential_tile_proofs_match_raw_rfc9162_prover_1_to_600() {
                 &FastHasher,
                 PUBLIC_DIR,
                 n as u64,
+                raw_root,
                 idx as u64,
             )
             .unwrap_or_else(|e| panic!("tile inclusion(idx={idx}, n={n}) failed: {e}"));
@@ -3304,6 +3307,7 @@ fn differential_tile_proofs_match_raw_rfc9162_prover_1_to_600() {
                 &Sha256Oracle,
                 PUBLIC_DIR,
                 n as u64,
+                root,
                 idx as u64,
             )
             .expect("sha incl");

@@ -892,16 +892,19 @@ pub fn check_concurrent_reader_public<H: HashOracle, V: SignatureOracle>(
                 required_vkeys,
             )
             .map_err(|e| format!("concurrent reader verify_checkpoint_note failed: {e:?}"))?;
-            let sz = vc.tree_size();
+            let (sz, root) = (vc.tree_size(), vc.root_hash());
             if sz > 0 {
                 // Verify an inclusion proof for the rightmost leaf `sz - 1` and leaf `0` from tiles!
-                tlog_store::build_inclusion_proof_from_tiles(reader, hasher, public_dir, sz, 0)
-                    .map_err(|e| format!("concurrent reader inclusion(0, {sz}) failed: {e}"))?;
+                tlog_store::build_inclusion_proof_from_tiles(
+                    reader, hasher, public_dir, sz, root, 0,
+                )
+                .map_err(|e| format!("concurrent reader inclusion(0, {sz}) failed: {e}"))?;
                 tlog_store::build_inclusion_proof_from_tiles(
                     reader,
                     hasher,
                     public_dir,
                     sz,
+                    root,
                     sz - 1,
                 )
                 .map_err(|e| {

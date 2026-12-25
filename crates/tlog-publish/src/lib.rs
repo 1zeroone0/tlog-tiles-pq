@@ -269,11 +269,12 @@ impl<W: Witness> Publisher<W> {
                 &Sha256Oracle,
                 self.store.public_dir(),
                 self.store.tree_size(),
+                self.store.root_hash(),
                 index,
             )?,
             checkpoint: self.witnessed_checkpoint(old_size)?,
         };
-        // Exactly what a reader will check.
+        // Exactly what a reader will check. No fault that we know of gets this far.
         proof.verify(&self.policy, entry)?;
         Ok(proof)
     }

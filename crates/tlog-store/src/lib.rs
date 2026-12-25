@@ -480,9 +480,15 @@ mod tests {
 
         // Inclusion proofs across boundary indices.
         for index in [0u64, 1, 4, 254, 255, 256, 257, 511, 512, 599] {
-            let proof =
-                build_inclusion_proof_from_tiles(&fs, &ToyHasher, store2.public_dir(), 600, index)
-                    .expect("inclusion proof");
+            let proof = build_inclusion_proof_from_tiles(
+                &fs,
+                &ToyHasher,
+                store2.public_dir(),
+                600,
+                final_root,
+                index,
+            )
+            .expect("inclusion proof");
             let entry = format!("entry-{index}").into_bytes();
             let lh = VerifiedTlogCore::leaf_hash(&ToyHasher, &entry).expect("leaf hash");
             VerifiedTlogCore::verify_inclusion(&ToyHasher, index, 600, lh, &proof, final_root)
@@ -839,6 +845,28 @@ mod tests {
         }
         assert_eq!(signer.call_count(), 0, "must not sign");
         assert_eq!(fs.state.borrow().files, files_before, "must not write");
+    }
+
+    #[test]
+    fn no_proof_is_built_from_a_damaged_tile() {
+        let entries: Vec<String> = (0..300).map(|i| format!("entry-{i}")).collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let (fs, root) = closed_log(&MockSigner::new(), &[&entries]);
+        let dir = "/log/public";
+        let old_root = root_from_tiles(&fs, &ToyHasher, dir, 300, 256).expect("root");
+        let inclusion =
+            || build_inclusion_proof_from_tiles(&fs, &ToyHasher, dir, 300, root, 5).map(drop);
+        let consistency = || {
+            build_consistency_proof_from_tiles(&fs, &ToyHasher, dir, 256, 300, old_root, root)
+                .map(drop)
+        };
+        assert_eq!((inclusion(), consistency()), (Ok(()), Ok(())));
+
+        // Both proofs need the root of the last 44 entries.
+        let tile = "/log/public/tile/0/001.p/44";
+        fs.state.borrow_mut().files.get_mut(tile).expect("tile")[0] ^= 1;
+        assert!(matches!(inclusion(), Err(StoreError::Proof(_))));
+        assert!(matches!(consistency(), Err(StoreError::Proof(_))));
     }
 
     #[test]
@@ -1403,9 +1431,15 @@ mod tests {
 
         // Proving inclusion against historical checkpoint size=250 must succeed via full-tile fallback.
         for idx in [0u64, 127, 249] {
-            let proof =
-                build_inclusion_proof_from_tiles(&fs, &ToyHasher, store.public_dir(), 250, idx)
-                    .expect("inclusion proof via full-tile fallback");
+            let proof = build_inclusion_proof_from_tiles(
+                &fs,
+                &ToyHasher,
+                store.public_dir(),
+                250,
+                r250.root_hash,
+                idx,
+            )
+            .expect("inclusion proof via full-tile fallback");
             let entry = format!("entry-{idx}").into_bytes();
             let lh = VerifiedTlogCore::leaf_hash(&ToyHasher, &entry).expect("leaf hash");
             VerifiedTlogCore::verify_inclusion(&ToyHasher, idx, 250, lh, &proof, r250.root_hash)

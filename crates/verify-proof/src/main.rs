@@ -187,6 +187,7 @@ fn cmd_inclusion(args: &[String]) -> Result<String, CliError> {
         &Sha256Oracle,
         &tiles_dir,
         verified.tree_size(),
+        verified.root_hash(),
         index,
     )
     .map_err(|e| CliError::Failed(format!("failed to build inclusion proof from tiles: {e}")))?;

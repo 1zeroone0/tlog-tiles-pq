@@ -1,7 +1,7 @@
 //! Untrusted C2SP tile-based RFC 9162 inclusion/consistency proof generators and offline auditor.
 //!
-//! Proof generators read ONLY the minimal C2SP hash tiles (`tile/<L>/<N>[.p/<W>]`) required
-//! and self-verify every generated proof through `VerifiedTlogCore` before returning.
+//! Proof generators read ONLY the minimal C2SP hash tiles (`tile/<L>/<N>[.p/<W>]`) required, and
+//! check every proof against the caller's root through `VerifiedTlogCore` before returning it.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -36,13 +36,15 @@ pub struct AuditSummary<H, V> {
     pub hash_tiles_checked: u64,
 }
 
-/// Build an RFC 9162 inclusion proof for leaf `index` at `tree_size` by reading ONLY the needed
-/// C2SP hash tiles under `public_dir`, and self-verify the result via `VerifiedTlogCore::verify_inclusion`.
+/// Build an RFC 9162 inclusion proof for leaf `index` in the tree `(tree_size, root_hash)` by reading
+/// ONLY the needed C2SP hash tiles under `public_dir`, and check the result via
+/// `VerifiedTlogCore::verify_inclusion`. The leaf hash comes from the tiles as well.
 pub fn build_inclusion_proof_from_tiles<F: StoreFs, H: HashOracle>(
     fs: &F,
     hasher: &H,
     public_dir: &str,
     tree_size: u64,
+    root_hash: Hash32,
     index: u64,
 ) -> Result<Vec<Hash32>, StoreError> {
     if tree_size == 0 {
@@ -57,7 +59,6 @@ pub fn build_inclusion_proof_from_tiles<F: StoreFs, H: HashOracle>(
     build_inclusion_rec(&mut reader, 0, tree_size, index, &mut proof)?;
 
     let leaf_hash = reader.aligned_subtree_hash(index, 0)?;
-    let root_hash = reader.subtree_hash(0, tree_size)?;
     VerifiedTlogCore::verify_inclusion(hasher, index, tree_size, leaf_hash, &proof, root_hash)?;
 
     Ok(proof)
