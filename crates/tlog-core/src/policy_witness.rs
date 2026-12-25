@@ -438,7 +438,9 @@ fn validate_note_key_name(s: &[u8]) -> (res: Result<(), NoteError>)
     Ok(())
 }
 
-fn validate_origin_or_cosigner_name(s: &[u8], is_origin: bool) -> (res: Result<(), NoteError>)
+/// Exactly the C2SP rule for log origins and cosigner names. Public so that callers can refuse a bad
+/// name before writing anything.
+pub fn validate_origin_or_cosigner_name(s: &[u8], is_origin: bool) -> (res: Result<(), NoteError>)
     ensures
         res.is_ok() <==> spec_valid_origin_or_cosigner_name(s@),
 {

@@ -714,6 +714,25 @@ mod tests {
     }
 
     #[test]
+    fn open_refuses_an_invalid_origin_before_touching_disk() {
+        let too_long = "x".repeat(256);
+        for origin in ["", "has space", "plus+sign", "new\nline", &too_long] {
+            let fs = MemFs::new();
+            let res = LogStore::open(
+                fs.clone(),
+                ToyHasher,
+                MockVerifier,
+                MockSigner::new(),
+                "/log",
+                origin.as_bytes().to_vec(),
+                1,
+            );
+            assert_eq!(res.err(), Some(StoreError::InvalidOrigin), "{origin:?}");
+            assert_eq!(fs.exists("/log"), Ok(false), "{origin:?} created files");
+        }
+    }
+
+    #[test]
     fn audit_detects_tampered_tile_or_entry_bundle() {
         let fs = MemFs::new();
         let origin = b"test.example/log".to_vec();

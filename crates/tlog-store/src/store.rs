@@ -12,9 +12,10 @@ use tlog_core::contract::{
     AppendError, BundleError, HashOracle, MerkleContract, NoteError, PolicyAndWitnessContract,
     ProofError, SignatureOracle, TileAndBundleContract, TilePathError,
 };
+use tlog_core::policy_witness::validate_origin_or_cosigner_name;
 use tlog_core::spec::{
     Frontier, Hash32, TilePath, VerifierKey, HASH_LEN, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
-    MAX_ORIGIN_OR_COSIGNER_NAME_BYTES, MAX_TILE_LEVEL_U64, TILE_WIDTH,
+    MAX_TILE_LEVEL_U64, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
 use vstd::prelude::Ghost;
@@ -41,7 +42,7 @@ pub enum StoreError {
     EmptyBatch,
     /// Timestamp must be strictly greater than zero (`> 0`).
     InvalidTimestamp,
-    /// Origin name is empty or exceeds C2SP maximum length.
+    /// Origin breaks the C2SP rule: 1 to 255 bytes of UTF-8 with no spaces, `+` or control characters.
     InvalidOrigin,
     /// Checkpoint signer returned an error.
     SignerFailed(String),
@@ -200,7 +201,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         if recovery_timestamp_unix_s == 0 {
             return Err(StoreError::InvalidTimestamp);
         }
-        if origin.is_empty() || origin.len() > MAX_ORIGIN_OR_COSIGNER_NAME_BYTES {
+        if validate_origin_or_cosigner_name(&origin, true).is_err() {
             return Err(StoreError::InvalidOrigin);
         }
         let raw_root = root_dir.into();
