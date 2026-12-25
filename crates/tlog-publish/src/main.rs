@@ -5,8 +5,8 @@
 //! - `1`: Failed. Running the same command again is safe.
 //! - `2`: Invalid CLI arguments or usage error.
 
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -132,11 +132,16 @@ fn publish(
     let log_dir = Path::new(flags.one("--log")?);
 
     let proof_path = proof_path(document);
-    if proof_path.try_exists().map_err(at(&proof_path))? {
-        return Err(CliError::Failed(format!(
-            "'{}' exists. It is kept, because an earlier proof shows more than a new one would",
-            proof_path.display()
-        )));
+    // Also `Ok` for a link to nowhere, which the proof could not replace either.
+    match fs::symlink_metadata(&proof_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(at(&proof_path)(e)),
+        Ok(_) => {
+            return Err(CliError::Failed(format!(
+                "'{}' exists, and is not replaced. If it is the proof of this document, keep it: a later one shows less",
+                proof_path.display()
+            )))
+        }
     }
     let hash = hash_document(document).map_err(failed)?;
     let policy = Policy::read(Path::new(policy)).map_err(failed)?;
@@ -154,7 +159,21 @@ fn publish(
 
     let now = unix_time();
     let mut publisher = Publisher::open(log_dir, key, policy, witnesses, now).map_err(failed)?;
-    let proof = add(&mut publisher, hash, now).map_err(failed)?;
+    let size = publisher.tree_size();
+    let proof = add(&mut publisher, hash, now).map_err(|e| {
+        let mut message = e.to_string();
+        if publisher.tree_size() > size {
+            message += ". The document is in the log now, but has no proof yet: run this again before you change it";
+        }
+        CliError::Failed(message)
+    })?;
+    if hash_document(document).map_err(failed)? != hash {
+        return Err(CliError::Failed(format!(
+            "'{}' was changed in the meantime. Entry {} of the log is what it said before",
+            document.display(),
+            proof.index
+        )));
+    }
     let mut public = Builder::new();
     #[cfg(unix)]
     public.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));

@@ -26,6 +26,10 @@ pub fn main(
             "command-line arguments must be valid UTF-8".to_string(),
         )),
         Ok([]) => Err(CliError::Usage("missing subcommand".to_string())),
+        // Messages repeat the names of files, and a name could write a line of its own.
+        Ok(args) if args.iter().any(|arg| arg.contains(char::is_control)) => Err(CliError::Usage(
+            "command-line arguments must not contain control characters".to_string(),
+        )),
         // Only the first two can ask for help. A later one may be the name of a file.
         Ok(args)
             if args[0] == "help"

@@ -29,7 +29,12 @@ pub enum WitnessError {
 impl fmt::Display for WitnessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Conflict { size } => write!(f, "last signed a tree of {size} entries"),
+            Self::Conflict { size } => {
+                write!(
+                    f,
+                    "did not sign, and says that its last tree has {size} entries"
+                )
+            }
             Self::Refused(why) => write!(f, "refused to sign: {why}"),
             Self::Unavailable(why) => write!(f, "gave no answer: {why}"),
         }
@@ -200,8 +205,10 @@ impl Witness for HttpWitness {
             .map_err(unavailable)?;
 
         let status = response.status();
+        // A witness can send anything, and this may end up on a terminal.
         let text = String::from_utf8_lossy(&reply);
-        let answer = format!("{}: {status}: {}", self.url, text.trim());
+        let first_line = text.lines().next().unwrap_or_default().escape_debug();
+        let answer = format!("{}: {status}: {first_line}", self.url);
         match status.as_u16() {
             200 => Ok(reply),
             409 => match decode_dec_u64(reply.strip_suffix(b"\n").unwrap_or(&reply)) {

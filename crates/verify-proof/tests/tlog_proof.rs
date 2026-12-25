@@ -464,6 +464,10 @@ fn a_reader_checks_files_from_the_command_line() {
         let args = format!("commitment --policy policy --commitment {name}");
         refused(&args, &format!("failed to read '{name}'"));
     }
+    // Nor can a name write a line of its own on the terminal.
+    let args = "commitment --policy policy --commitment x\u{1b}[2K\rOK";
+    let (code, text) = verify_proof(dir.path(), args);
+    assert!(code == Some(2) && !text.contains('\u{1b}'), "{text}");
 }
 
 #[test]

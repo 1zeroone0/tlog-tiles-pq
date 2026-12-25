@@ -36,6 +36,13 @@ fn tlog_publish(dir: &Path, args: &[&str]) -> Output {
     command.output().expect("run tlog-publish")
 }
 
+/// Logs a document, with the files that [`new_log`] made.
+fn commitment(document: &str) -> [&str; 9] {
+    let files = ["--policy", "policy", "--key", "key", "--log", "log"];
+    let [a, b, c, d, e, f] = files;
+    ["commitment", a, b, c, d, e, f, "--commitment", document]
+}
+
 fn stdout(output: &Output) -> &str {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -67,15 +74,8 @@ fn publish_and_verify(dir: &Path, policy: &Policy) {
     let read = |name: &str| fs::read(dir.join(name)).expect("read");
     fs::write(dir.join("plan"), "Test 200 people.").expect("write");
     fs::write(dir.join("result"), "No effect.").expect("write");
-    let files = ["--policy", "policy", "--key", "key", "--log", "log"];
-    let plan = [&["commitment"], &files[..], &["--commitment", "plan"]].concat();
-    let result = [
-        &["result"],
-        &files[..],
-        &["--commitment", "plan"],
-        &["--result", "result"],
-    ];
-    let result = result.concat();
+    let plan = commitment("plan");
+    let result = [&["result"], &plan[1..], &["--result", "result"]].concat();
 
     // The plan has no proof yet, so its result has nothing to refer to.
     assert_fails(&tlog_publish(dir, &result), 1, "plan.tlog-proof");
@@ -179,14 +179,20 @@ fn witness_key() -> MlDsa44Key {
     MlDsa44Key::from_seed(WITNESS.into(), &[7; 32]).expect("key")
 }
 
-/// A new log, with a [`LocalWitness`] behind a small server.
-fn new_log_with_witness(dir: &Path) -> Policy {
+/// A new log, with a [`LocalWitness`] behind a small server. `intervene` gets the number of each
+/// request, from 1, and can answer in place of the witness.
+fn new_log_with_witness(
+    dir: &Path,
+    mut intervene: impl FnMut(u32) -> Option<(&'static str, Vec<u8>)> + Send + 'static,
+) -> Policy {
     let (listener, address) = listen();
     let vkey = format_vkey(witness_key().verifier_key());
     let policy = new_log(dir, &vkey, &format!("http://{address}/w/"));
     let mut witness = LocalWitness::new(witness_key(), policy.origin(), policy.log_keys());
+    let mut number = 0;
     serve(listener, move |request| {
-        add_checkpoint(&mut witness, request)
+        number += 1;
+        intervene(number).unwrap_or_else(|| add_checkpoint(&mut witness, request))
     });
     policy
 }
@@ -194,28 +200,87 @@ fn new_log_with_witness(dir: &Path) -> Policy {
 #[test]
 fn publishes_with_a_witness_over_http() {
     let dir = temp_dir();
-    let policy = new_log_with_witness(dir.path());
+    let policy = new_log_with_witness(dir.path(), |_| None);
     publish_and_verify(dir.path(), &policy);
+}
+
+/// The index of a document in the log, by the proof next to it.
+fn proven_index(policy: &Policy, document: &Path) -> u64 {
+    let entry = commitment_entry(hash_document(document).expect("document"));
+    let proof = TlogProof::read_for(document).expect("a whole proof");
+    proof.verify(policy, &entry).expect("valid").index
+}
+
+// In the next two tests, the first request is about the log as it was, and the second about the log
+// with the new entry.
+
+#[test]
+fn a_failure_after_the_entry_was_added_says_so() {
+    let dir = temp_dir();
+    let policy = new_log_with_witness(dir.path(), |request| {
+        let fake = b"\x1b[2K\rOK entry 7\nOK entry 8".to_vec();
+        (request == 2).then_some(("503 Service Unavailable", fake))
+    });
+    let document = dir.path().join("plan");
+    fs::write(&document, "Test 200 people.").expect("write");
+    let output = tlog_publish(dir.path(), &commitment("plan"));
+    // The reply of a witness must not look like something that the tool says.
+    let reply = r"503 Service Unavailable: \u{1b}[2K\rOK entry 7. The document is in the log now";
+    assert_fails(&output, 1, reply);
+
+    stdout(&tlog_publish(dir.path(), &commitment("plan")));
+    assert_eq!(proven_index(&policy, &document), 0);
+}
+
+#[test]
+fn a_document_that_changes_meanwhile_gets_no_proof() {
+    let dir = temp_dir();
+    let document = dir.path().join("plan");
+    fs::write(&document, "Test 200 people.").expect("write");
+    let edited = document.clone();
+    let policy = new_log_with_witness(dir.path(), move |request| {
+        if request == 2 {
+            fs::write(&edited, "Test 100 people.").expect("write");
+        }
+        None
+    });
+    let output = tlog_publish(dir.path(), &commitment("plan"));
+    assert_fails(&output, 1, "'plan' was changed in the meantime");
+    assert!(!proof_path(&document).exists());
+
+    stdout(&tlog_publish(dir.path(), &commitment("plan")));
+    assert_eq!(proven_index(&policy, &document), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dead_link_in_place_of_the_proof_is_noticed_before_logging() {
+    let dir = temp_dir();
+    new_log_with_witness(dir.path(), |_| None);
+    fs::write(dir.path().join("plan"), "Test 200 people.").expect("write");
+    let link = dir.path().join("plan.tlog-proof");
+    std::os::unix::fs::symlink("nowhere", link).expect("link");
+    let output = tlog_publish(dir.path(), &commitment("plan"));
+    assert_fails(&output, 1, "'plan.tlog-proof' exists");
+    assert!(!dir.path().join("log").exists());
 }
 
 /// Stops the tool at many moments of a run, and then runs the same command again.
 #[test]
 fn a_killed_command_can_be_run_again() {
     let dir = temp_dir();
-    let policy = new_log_with_witness(dir.path());
-    let files = ["--policy", "policy", "--key", "key", "--log", "log"];
+    let policy = new_log_with_witness(dir.path(), |_| None);
     let kills = 40;
     let mut whole_run = Duration::ZERO;
     for index in 0..kills + 2 {
         let name = format!("plan-{index}");
         let document = dir.path().join(&name);
         fs::write(&document, &name).expect("write");
-        let args = [&["commitment"], &files[..], &["--commitment", &name]].concat();
 
         // The first two are left alone. One creates the log, and one shows how long the others take.
         if index >= 2 {
             let mut command = Command::new(TOOL);
-            command.current_dir(dir.path()).args(&args);
+            command.current_dir(dir.path()).args(commitment(&name));
             command.stdout(Stdio::null()).stderr(Stdio::null());
             let mut process = command.spawn().expect("start");
             thread::sleep(whole_run * (index - 2) / kills);
@@ -224,17 +289,14 @@ fn a_killed_command_can_be_run_again() {
         }
         if !proof_path(&document).exists() {
             let started = Instant::now();
-            stdout(&tlog_publish(dir.path(), &args));
+            stdout(&tlog_publish(dir.path(), &commitment(&name)));
             if index == 1 {
                 whole_run = started.elapsed();
             }
         }
 
         // Nothing is lost, and nothing is logged twice.
-        let entry = commitment_entry(hash_document(&document).expect("document"));
-        let proof = TlogProof::read_for(&document).expect("a whole proof");
-        let logged = proof.verify(&policy, &entry).expect("valid");
-        assert_eq!(logged.index, u64::from(index));
+        assert_eq!(proven_index(&policy, &document), u64::from(index));
     }
 }
 
@@ -243,22 +305,19 @@ fn a_killed_command_can_be_run_again() {
 #[test]
 fn half_a_proof_is_never_left_behind() {
     let dir = temp_dir();
-    let policy = new_log_with_witness(dir.path());
-    fs::write(dir.path().join("plan"), "Test 200 people.").expect("write");
-    let files = ["--policy", "policy", "--key", "key", "--log", "log"];
-    let args = [&["commitment"], &files[..], &["--commitment", "plan"]].concat();
+    let policy = new_log_with_witness(dir.path(), |_| None);
+    let document = dir.path().join("plan");
+    fs::write(&document, "Test 200 people.").expect("write");
+    let args = commitment("plan");
 
     let mut limited = Command::new("bash");
     limited.args(["-c", r#"ulimit -f 5; exec "$0" "$@""#, TOOL]);
-    let output = limited.current_dir(dir.path()).args(&args).output();
+    let output = limited.current_dir(dir.path()).args(args).output();
     assert!(!output.expect("run bash").status.success());
-    assert!(!dir.path().join("plan.tlog-proof").exists());
+    assert!(!proof_path(&document).exists());
 
     stdout(&tlog_publish(dir.path(), &args));
-    let document = dir.path().join("plan");
-    let entry = commitment_entry(hash_document(&document).expect("document"));
-    let proof = TlogProof::read_for(&document).expect("a whole proof");
-    assert_eq!(proof.verify(&policy, &entry).expect("valid").index, 0);
+    assert_eq!(proven_index(&policy, &document), 0);
 }
 
 #[test]
