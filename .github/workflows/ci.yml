@@ -42,6 +42,27 @@ jobs:
       - name: Run live interop tests with Go filippo.io/torchwood v0.11.0 and its witness
         run: cargo test -p tlog-crypto -p tlog-publish -- --ignored
 
+  flashprove:
+    name: FlashProve's verifier, on commitments from the log
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: anthropics/FlashProve
+          ref: c0b901329435f3060a9b98720529ef1d5575ae69
+          path: FlashProve
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the compiler that FlashProve pins
+        run: ./FlashProve/build.sh fetch
+
+      - name: Run the example, which fails if FlashProve does not accept the reply
+        run: cargo run --example flashprove -- FlashProve
+
   advisories:
     name: RustSec advisories
     runs-on: ubuntu-latest

@@ -4,20 +4,19 @@
 //! cargo run --example demo
 //! ```
 //!
-//! The keys are fixed and the witness runs in this process, so that the demo needs no setup and no
-//! network. The rest is real: the signatures, the log on disk, and every check.
+//! The lab's log and the witness are set up in `common`.
+
+mod common;
 
 use std::error::Error;
 use std::path::Path;
 use std::{fs, io};
 
-use tlog_core::spec::Hash32;
-use tlog_crypto::{format_vkey, MlDsa44Key, Sha256Oracle};
-use tlog_publish::{unix_time, LocalWitness, LogKey, PublishError, Publisher, Witness};
-use tlog_store::CheckpointSigner;
-use verify_proof::{commitment_entry, leaf_hash, result_entry, verify_result, Policy};
+use common::{hash, must_fail, new_witness, open, policy_for};
+use tlog_publish::unix_time;
+use verify_proof::{commitment_entry, leaf_hash, result_entry, verify_result};
 
-const LAB: &[u8] = b"lab.example/predictions";
+const LAB: &str = "lab.example/predictions";
 
 const PREDICTION: &str = "Model 7 will score above 70%.";
 const RESULT: &str = "Model 7 scored 61%.";
@@ -29,8 +28,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let [log_dir, backup, new_log] = ["log", "backup", "new-log"].map(|d| dir.path().join(d));
 
     // The lab has the secret key. Readers have a policy: the public keys of the lab and the witness.
-    let mut witness = new_witness("witness.example", 3);
-    let policy = policy_for(&witness)?;
+    let mut witness = new_witness("witness.example", 3, LAB);
+    let policy = policy_for(LAB, &witness);
 
     println!("A lab logs a prediction, and then the result. The log holds only their hashes.\n");
     println!("  1. \"{PREDICTION}\"");
@@ -69,8 +68,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     // Nothing stops the lab from signing another log. It can even run a witness of its own for that.
-    let mut own_witness = new_witness("lab.example/witness", 4);
-    let mut log = open(&new_log, &policy_for(&own_witness)?, &mut own_witness)?;
+    let mut own_witness = new_witness("lab.example/witness", 4, LAB);
+    let mut log = open(&new_log, &policy_for(LAB, &own_witness), &mut own_witness)?;
     let own_proof = log.commitment(prediction, unix_time())?;
     log.result((prediction, &own_proof), hash(BETTER_RESULT), unix_time())?;
     drop(log);
@@ -97,47 +96,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("What a valid proof does not show:");
     println!(
-        "  - That the lab did not know the result earlier. A log shows the order of publishing."
+        "  - That the lab did not know the result earlier. A log orders publishing, not work."
     );
-    println!(
-        "  - That there was only one prediction. The log has them all, but a proof is about one."
-    );
+    println!("  - That there was only one prediction. The log has them all, a proof is about one.");
     Ok(())
-}
-
-fn hash(document: &str) -> Hash32 {
-    Sha256Oracle::digest(document.as_bytes())
-}
-
-fn must_fail<T, E: Error>(cheat: &str, outcome: Result<T, E>) {
-    match outcome {
-        Ok(_) => panic!("this must not work: {cheat}"),
-        Err(why) => println!("  {cheat}\n    Refused: {why}.\n"),
-    }
-}
-
-fn lab_key() -> LogKey {
-    LogKey::from_seeds(LAB, &[[1; 32], [2; 32]]).expect("valid name")
-}
-
-fn new_witness(name: &str, seed: u8) -> LocalWitness {
-    let key = MlDsa44Key::from_seed(name.into(), &[seed; 32]).expect("valid name");
-    LocalWitness::new(key, LAB, lab_key().required_vkeys())
-}
-
-fn policy_for(witness: &LocalWitness) -> Result<Policy, Box<dyn Error>> {
-    let (log, witness) = (lab_key().policy_lines(), format_vkey(witness.key()));
-    let file = format!("{log}witness w {witness}\nquorum w\n");
-    Ok(Policy::parse(file.as_bytes())?)
-}
-
-fn open<'a>(
-    dir: &Path,
-    policy: &Policy,
-    witness: &'a mut LocalWitness,
-) -> Result<Publisher<&'a mut LocalWitness>, PublishError> {
-    let now = unix_time();
-    Publisher::open(dir, lab_key(), policy.clone(), vec![witness], now)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
