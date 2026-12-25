@@ -11,7 +11,8 @@ use tlog_core::contract::{
     TileAndBundleContract,
 };
 use tlog_core::spec::{
-    Frontier, Hash32, TilePath, VerifiedCheckpoint, VerifierKey, MAX_TILE_LEVEL_U64, TILE_WIDTH,
+    Frontier, Hash32, TilePath, VerifiedCheckpoint, VerifierKey, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
+    MAX_TILE_LEVEL_U64, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
 
@@ -108,7 +109,7 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
     required_vkeys: &[VerifierKey],
 ) -> Result<AuditSummary<H, V>, StoreError> {
     let cp_path = join_path(public_dir, "checkpoint");
-    let cp_bytes = fs.read_file(&cp_path)?;
+    let cp_bytes = fs.read_file(&cp_path, MAX_NOTE_BYTES)?;
     let verified = VerifiedTlogCore::verify_checkpoint_note(
         hasher,
         verifier,
@@ -144,7 +145,8 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
     // Level 0: verify every entry bundle against its level-0 hash tile.
     let full_l0 = VerifiedTlogCore::tile_full_count(tree_size, 0);
     let partial_l0 = VerifiedTlogCore::tile_partial_width(tree_size, 0);
-    let mut prev_full_roots = Vec::with_capacity(full_l0 as usize);
+    // Grows as tiles are read. A signed `tree_size` can still be absurd, so it never sizes a buffer.
+    let mut prev_full_roots = Vec::new();
 
     for tile_idx in 0..full_l0 {
         let hashes = verify_entry_bundle_against_l0_tile(fs, hasher, public_dir, tile_idx, None)?;
@@ -266,7 +268,7 @@ fn verify_entry_bundle_against_l0_tile<F: StoreFs, H: HashOracle>(
         index,
         partial_width,
     })?;
-    let bundle_raw = fs.read_file(&join_path(public_dir, &bundle_rel))?;
+    let bundle_raw = fs.read_file(&join_path(public_dir, &bundle_rel), MAX_BUNDLE_BYTES)?;
     let entries = VerifiedTlogCore::decode_entry_bundle(&bundle_raw, expected_count)?;
     let tile_hashes = read_hash_tile(fs, public_dir, 0, index, partial_width)?;
 

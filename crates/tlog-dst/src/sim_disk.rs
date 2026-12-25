@@ -686,16 +686,12 @@ impl StoreFs for SimDiskReader {
         Ok(self.state.borrow().resolve_volatile(&norm).is_some())
     }
 
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+    fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>, FsError> {
         let norm = normalize_path(path)?;
         let st = self.state.borrow();
         let ino = st.resolve_volatile_file(&norm)?;
-        Ok(st
-            .files
-            .get(&ino)
-            .ok_or(FsError::NotFound(norm))?
-            .volatile_data
-            .clone())
+        let file = st.files.get(&ino).ok_or(FsError::NotFound(norm))?;
+        copy_within_limit(&file.volatile_data, max_len, path)
     }
 
     fn write_file_and_sync(&mut self, _path: &str, _data: &[u8]) -> Result<(), FsError> {
@@ -1217,6 +1213,13 @@ fn write_volatile_bytes(st: &mut SimDiskState, norm: &str, data: &[u8]) -> Resul
     }
 }
 
+fn copy_within_limit(data: &[u8], max_len: usize, path: &str) -> Result<Vec<u8>, FsError> {
+    if data.len() > max_len {
+        return Err(FsError::TooLarge(path.to_string()));
+    }
+    Ok(data.to_vec())
+}
+
 fn fault_to_err(fault: InjectedFault, op_name: &str, path: &str) -> FsError {
     match fault {
         InjectedFault::Enospc => FsError::Io(format!("ENOSPC on {op_name} '{path}'")),
@@ -1267,7 +1270,7 @@ impl StoreFs for SimDisk {
         Ok(st.resolve_volatile(&norm).is_some())
     }
 
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+    fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>, FsError> {
         let norm = normalize_path(path)?;
         let mut st = self.state.borrow_mut();
         if st.crashed {
@@ -1277,12 +1280,8 @@ impl StoreFs for SimDisk {
             return Err(fault_to_err(fault, "read", &norm));
         }
         let ino = st.resolve_volatile_file(&norm)?;
-        Ok(st
-            .files
-            .get(&ino)
-            .ok_or(FsError::NotFound(norm))?
-            .volatile_data
-            .clone())
+        let file = st.files.get(&ino).ok_or(FsError::NotFound(norm))?;
+        copy_within_limit(&file.volatile_data, max_len, path)
     }
 
     fn write_file_and_sync(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {

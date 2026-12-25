@@ -13,8 +13,8 @@ use tlog_core::contract::{
     ProofError, SignatureOracle, TileAndBundleContract, TilePathError,
 };
 use tlog_core::spec::{
-    Frontier, Hash32, TilePath, VerifierKey, HASH_LEN, MAX_ORIGIN_OR_COSIGNER_NAME_BYTES,
-    MAX_TILE_LEVEL_U64, TILE_WIDTH,
+    Frontier, Hash32, TilePath, VerifierKey, HASH_LEN, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
+    MAX_ORIGIN_OR_COSIGNER_NAME_BYTES, MAX_TILE_LEVEL_U64, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
 use vstd::prelude::Ghost;
@@ -235,7 +235,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         // 4. Verify existing public/checkpoint (fail-stop on any corruption — NEVER re-sign over it).
         let checkpoint_path = join_path(&public_dir, "checkpoint");
         let (base_size, base_root, checkpoint_bytes) = if fs.exists(&checkpoint_path)? {
-            let raw_cp = fs.read_file(&checkpoint_path)?;
+            let raw_cp = fs.read_file(&checkpoint_path, MAX_NOTE_BYTES)?;
             let verified = VerifiedTlogCore::verify_checkpoint_note(
                 &hasher,
                 &verifier,
@@ -504,7 +504,9 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
                 index: bundle_idx,
                 partial_width: None,
             })?;
-            let raw = self.fs.read_file(&join_path(&self.public_dir, &rel))?;
+            let raw = self
+                .fs
+                .read_file(&join_path(&self.public_dir, &rel), MAX_BUNDLE_BYTES)?;
             let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, TILE_WIDTH)?;
             if bundle_idx == start_bundle && base_rem > 0 {
                 verify_prefix_hashes(
@@ -530,7 +532,9 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
                 index: end_full_bundles,
                 partial_width: Some(end_rem as u8),
             })?;
-            let raw = self.fs.read_file(&join_path(&self.public_dir, &rel))?;
+            let raw = self
+                .fs
+                .read_file(&join_path(&self.public_dir, &rel), MAX_BUNDLE_BYTES)?;
             let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, end_rem)?;
             if end_full_bundles == start_bundle && base_rem > 0 {
                 verify_prefix_hashes(
@@ -602,9 +606,10 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
                 index: bundle_idx,
                 partial_width: Some(old_rem as u8),
             })?;
-            let existing_raw = self
-                .fs
-                .read_file(&join_path(&self.public_dir, &existing_rel))?;
+            let existing_raw = self.fs.read_file(
+                &join_path(&self.public_dir, &existing_rel),
+                MAX_BUNDLE_BYTES,
+            )?;
             let mut bundle_entries = VerifiedTlogCore::decode_entry_bundle(&existing_raw, old_rem)?;
             let expected_hashes = read_hash_tile(
                 &self.fs,
@@ -1076,7 +1081,7 @@ pub(crate) fn read_hash_tile<F: StoreFs>(
         partial_width,
     })?;
     let full_path = join_path(public_dir, &rel);
-    let raw = fs.read_file(&full_path)?;
+    let raw = fs.read_file(&full_path, TILE_WIDTH * HASH_LEN)?;
     let expected_count = match partial_width {
         Some(w) => usize::from(w),
         None => TILE_WIDTH,

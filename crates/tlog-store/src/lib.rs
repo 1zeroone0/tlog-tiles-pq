@@ -12,7 +12,7 @@ pub mod fs;
 pub mod proofs;
 pub mod store;
 
-pub use fs::{FsError, RealDirLock, RealFs, StoreFs};
+pub use fs::{read_at_most, FsError, RealDirLock, RealFs, StoreFs};
 pub use proofs::{
     audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
     AuditSummary,
@@ -28,7 +28,7 @@ mod tests {
     use tlog_core::contract::{HashOracle, MerkleContract, SignatureOracle, TileAndBundleContract};
     use tlog_core::spec::{
         Hash32, KeyId, SignatureType, TilePath, VerifierKey, ED25519_PUBLIC_KEY_LEN,
-        MAX_ENTRY_BYTES, SIGNATURE_LINE_PREFIX, SIG_TYPE_ED25519,
+        MAX_ENTRY_BYTES, MAX_NOTE_BYTES, SIGNATURE_LINE_PREFIX, SIG_TYPE_ED25519,
     };
     use tlog_core::VerifiedTlogCore;
 
@@ -298,14 +298,14 @@ mod tests {
             Ok(st.files.contains_key(norm) || st.dirs.contains(norm))
         }
 
-        fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+        fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>, FsError> {
             let norm = trim_trailing_slashes(path);
-            self.state
-                .borrow()
-                .files
-                .get(norm)
-                .cloned()
-                .ok_or_else(|| FsError::NotFound(norm.to_string()))
+            let st = self.state.borrow();
+            match st.files.get(norm) {
+                None => Err(FsError::NotFound(norm.to_string())),
+                Some(data) if data.len() > max_len => Err(FsError::TooLarge(norm.to_string())),
+                Some(data) => Ok(data.clone()),
+            }
         }
 
         fn write_file_and_sync(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
@@ -769,6 +769,55 @@ mod tests {
     }
 
     #[test]
+    fn audit_does_not_size_buffers_from_the_signed_tree_size() {
+        // One signed note claiming 2^62 entries, and nothing else. Reserving room for its 2^54
+        // tiles aborts the process; reading them one at a time stops at the first missing file.
+        let fs = MemFs::new();
+        let mut signer = MockSigner::new();
+        let origin = b"test.example/log";
+        let note = signer
+            .sign_checkpoint(origin, 1 << 62, Hash32([7; 32]), 1)
+            .expect("sign");
+        fs.put_file("/log/public/checkpoint", note);
+
+        let err = audit_log_dir(
+            &fs,
+            &ToyHasher,
+            &MockVerifier,
+            "/log/public",
+            origin,
+            signer.required_vkeys(),
+        )
+        .err()
+        .expect("no tiles to audit");
+        assert!(matches!(err, StoreError::Fs(FsError::NotFound(_))), "{err}");
+    }
+
+    #[test]
+    fn real_fs_refuses_a_file_over_the_callers_limit() {
+        let dir = std::env::temp_dir().join(format!("tlog-store-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fs = RealFs::open_or_create(&dir).expect("open RealFs capability");
+        let path = dir.join("note");
+        let path_str = path.to_str().expect("utf8");
+
+        std::fs::write(&path, vec![b'x'; MAX_NOTE_BYTES]).expect("write");
+        assert_eq!(
+            fs.read_file(path_str, MAX_NOTE_BYTES)
+                .expect("at the limit")
+                .len(),
+            MAX_NOTE_BYTES
+        );
+        std::fs::write(&path, vec![b'x'; MAX_NOTE_BYTES + 1]).expect("write");
+        assert!(matches!(
+            fs.read_file(path_str, MAX_NOTE_BYTES),
+            Err(FsError::TooLarge(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn real_fs_exclusive_lock_and_roundtrip() {
         let dir =
             std::env::temp_dir().join(format!("tlog-store-realfs-test-{}", std::process::id()));
@@ -841,7 +890,10 @@ mod tests {
         let mut confined = RealFs::open_existing(&dir).expect("open confined root");
         let escape_str = symlink_path.to_string_lossy().into_owned();
         assert!(
-            confined.read_file(&escape_str).is_err(),
+            matches!(
+                confined.read_file(&escape_str, 64),
+                Err(FsError::PermissionDenied(_) | FsError::Io(_))
+            ),
             "cap-std RealFs must block symlink escape on read"
         );
         assert!(
@@ -850,10 +902,13 @@ mod tests {
         );
         assert!(
             confined
-                .read_file(&format!(
-                    "{dir_str}/../{}",
-                    outside.file_name().unwrap().to_string_lossy()
-                ))
+                .read_file(
+                    &format!(
+                        "{dir_str}/../{}",
+                        outside.file_name().unwrap().to_string_lossy()
+                    ),
+                    64
+                )
                 .is_err(),
             "cap-std RealFs must block '..' traversal"
         );

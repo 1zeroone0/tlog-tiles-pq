@@ -25,9 +25,9 @@ use tlog_core::contract::{
 };
 use tlog_core::spec::{
     Hash32, SignatureType, TilePath, VerifiedCheckpoint, VerifierKey, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN, HASH_LEN, KEY_ID_LEN, ML_DSA_44_COSIG_PAYLOAD_LEN,
-    ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, SIGNATURE_LINE_PREFIX, SIG_TYPE_ED25519,
-    TILE_WIDTH,
+    ED25519_SIGNATURE_LEN, HASH_LEN, KEY_ID_LEN, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
+    ML_DSA_44_COSIG_PAYLOAD_LEN, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN,
+    SIGNATURE_LINE_PREFIX, SIG_TYPE_ED25519, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{compute_key_id, Ed25519Key, HybridCheckpointSigner, MlDsa44Key, Sha256Oracle};
@@ -822,7 +822,7 @@ pub fn read_all_entries_from_public<F: StoreFs>(
         )
         .map_err(|e| format!("utf8 bundle path: {e}"))?;
         let raw = fs
-            .read_file(&format!("{public_dir}/{rel}"))
+            .read_file(&format!("{public_dir}/{rel}"), MAX_BUNDLE_BYTES)
             .map_err(|e| format!("read full bundle {rel}: {e}"))?;
         let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, TILE_WIDTH)
             .map_err(|e| format!("decode full bundle {rel}: {e:?}"))?;
@@ -839,7 +839,7 @@ pub fn read_all_entries_from_public<F: StoreFs>(
         )
         .map_err(|e| format!("utf8 partial bundle path: {e}"))?;
         let raw = fs
-            .read_file(&format!("{public_dir}/{rel}"))
+            .read_file(&format!("{public_dir}/{rel}"), MAX_BUNDLE_BYTES)
             .map_err(|e| format!("read partial bundle {rel}: {e}"))?;
         let decoded = VerifiedTlogCore::decode_entry_bundle(&raw, usize::from(partial))
             .map_err(|e| format!("decode partial bundle {rel}: {e:?}"))?;
@@ -882,7 +882,7 @@ pub fn check_concurrent_reader_public<H: HashOracle, V: SignatureOracle>(
                 .map_err(|e| format!("concurrent reader audit_log_dir failed: {e}"))?;
         } else {
             let raw_cp = reader
-                .read_file(&cp_path)
+                .read_file(&cp_path, MAX_NOTE_BYTES)
                 .map_err(|e| format!("read checkpoint: {e}"))?;
             let vc = VerifiedTlogCore::verify_checkpoint_note(
                 hasher,
@@ -984,7 +984,7 @@ pub fn check_signer_history_oracle<F: StoreFs, H: HashOracle, V: SignatureOracle
 
     let (disk_size, disk_root) = if cp_exists {
         let raw = fs
-            .read_file(&cp_path)
+            .read_file(&cp_path, MAX_NOTE_BYTES)
             .map_err(|e| format!("read({cp_path}): {e}"))?;
         let vc = VerifiedTlogCore::verify_checkpoint_note(
             hasher,

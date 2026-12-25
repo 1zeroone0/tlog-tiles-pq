@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tlog_core::spec::{Hash32, VerifierKey};
+use tlog_core::spec::{Hash32, VerifierKey, MAX_NOTE_BYTES};
 use tlog_crypto::{
     Ed25519Key, HybridCheckpointSigner, MlDsa44Key, RealSignatureOracle, Sha256Oracle,
 };
@@ -385,6 +385,31 @@ fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
     assert!(
         !stderr_str(&out).is_empty(),
         "expected error message on stderr"
+    );
+}
+
+#[test]
+fn oversized_checkpoint_is_refused_at_the_size_limit() {
+    let tmp = TempDir::new("oversized");
+    let path = tmp.path().join("checkpoint");
+    let file = fs::File::create(&path).expect("create");
+    file.set_len(MAX_NOTE_BYTES as u64 + 1).expect("set_len");
+
+    let key = MlDsa44Key::from_seed(b"example.com/log".to_vec(), [0x22; 32]).expect("key");
+    let out = run_cli(&[
+        "checkpoint",
+        "--origin",
+        "example.com/log",
+        "--vkey",
+        &key.vkey(),
+        "--checkpoint",
+        path.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_str(&out).contains("longer than the 262144-byte limit"),
+        "stderr={}",
+        stderr_str(&out)
     );
 }
 

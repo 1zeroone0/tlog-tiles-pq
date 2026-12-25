@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
@@ -22,6 +22,8 @@ pub enum FsError {
     PermissionDenied(String),
     /// Path is empty, non-UTF-8, or contains disallowed components (e.g. `..`).
     InvalidPath(String),
+    /// File is longer than the limit the caller gave to [`StoreFs::read_file`].
+    TooLarge(String),
     /// Any other I/O error (e.g. `EIO`, `ENOSPC`, `EROFS`). Callers must fail-stop.
     Io(String),
 }
@@ -33,6 +35,7 @@ impl fmt::Display for FsError {
             Self::AlreadyLocked(msg) => write!(f, "directory already locked: {msg}"),
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
+            Self::TooLarge(msg) => write!(f, "file too large: {msg}"),
             Self::Io(msg) => write!(f, "filesystem I/O error: {msg}"),
         }
     }
@@ -56,8 +59,11 @@ pub trait StoreFs {
     /// Return `true` iff `path` exists, propagating real I/O or permission errors.
     fn exists(&self, path: &str) -> Result<bool, FsError>;
 
-    /// Read the complete contents of the file at `path`.
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError>;
+    /// Read the whole file at `path`, refusing one longer than `max_len` bytes.
+    ///
+    /// Every C2SP object has a maximum size, so callers always state it. An oversized file in the
+    /// log directory then costs an error instead of memory.
+    fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>, FsError>;
 
     /// Write `data` to `path` (creating/truncating) and call `sync_all`.
     ///
@@ -99,8 +105,8 @@ impl<F: StoreFs + ?Sized> StoreFs for &mut F {
         (**self).exists(path)
     }
 
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
-        (**self).read_file(path)
+    fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>, FsError> {
+        (**self).read_file(path, max_len)
     }
 
     fn write_file_and_sync(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
@@ -281,8 +287,24 @@ fn map_io_err(path: &str, err: io::Error) -> FsError {
     match err.kind() {
         ErrorKind::NotFound => FsError::NotFound(format!("{path}: {err}")),
         ErrorKind::PermissionDenied => FsError::PermissionDenied(format!("{path}: {err}")),
+        ErrorKind::FileTooLarge => FsError::TooLarge(format!("{path}: {err}")),
         _ => FsError::Io(format!("{path}: {err}")),
     }
+}
+
+/// Read all of `reader`, buffering at most `max_len + 1` bytes. Longer input is an error.
+pub fn read_at_most(reader: impl Read, max_len: usize) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader
+        .take((max_len as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() > max_len {
+        return Err(io::Error::new(
+            ErrorKind::FileTooLarge,
+            format!("longer than the {max_len}-byte limit"),
+        ));
+    }
+    Ok(data)
 }
 
 impl StoreFs for RealFs {
@@ -309,9 +331,12 @@ impl StoreFs for RealFs {
             .map_err(|e| map_io_err(path, e))
     }
 
-    fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+    fn read_file(&self, path: &str, max_len: usize) -> Result<Vec<u8>, FsError> {
         let rel = self.rel_path(path)?;
-        self.root_dir.read(rel).map_err(|e| map_io_err(path, e))
+        self.root_dir
+            .open(rel)
+            .and_then(|file| read_at_most(file, max_len))
+            .map_err(|e| map_io_err(path, e))
     }
 
     fn write_file_and_sync(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {

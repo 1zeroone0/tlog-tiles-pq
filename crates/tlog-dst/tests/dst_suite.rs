@@ -21,7 +21,7 @@ use tlog_core::contract::{
     HashOracle, MerkleContract, NoteError, PolicyAndWitnessContract, SignatureOracle,
     TileAndBundleContract, WitnessError,
 };
-use tlog_core::spec::{Hash32, TilePath, VerifierKey, TILE_WIDTH};
+use tlog_core::spec::{Hash32, TilePath, VerifierKey, MAX_NOTE_BYTES, TILE_WIDTH};
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{RealSignatureOracle, Sha256Oracle};
 use tlog_dst::sim_disk::{
@@ -72,7 +72,7 @@ fn attach_live_concurrent_reader<H, V>(
         *checks_counter.borrow_mut() += 1;
         let cp_path = format!("{PUBLIC_DIR}/checkpoint");
         let cp_unchanged_size = if !full_audit {
-            if let Ok(raw) = reader.read_file(&cp_path) {
+            if let Ok(raw) = reader.read_file(&cp_path, MAX_NOTE_BYTES) {
                 let guard = last_verified_cp.borrow();
                 guard
                     .as_ref()
@@ -113,7 +113,7 @@ fn attach_live_concurrent_reader<H, V>(
             panic!("concurrent reader invariant violated right after {op:?} on '{path}': {err}");
         }
         if !full_audit {
-            if let Ok(raw) = reader.read_file(&cp_path) {
+            if let Ok(raw) = reader.read_file(&cp_path, MAX_NOTE_BYTES) {
                 if let Ok(vc) = VerifiedTlogCore::verify_checkpoint_note(
                     &hasher, &verifier, &raw, ORIGIN, &vkeys,
                 ) {
@@ -1236,7 +1236,10 @@ fn fault_class_7_fsync_eio_false_success_trap() {
         assert_eq!(raw_disk.false_success_trap_hits(), 1);
         raw_disk.crash_now(CrashMode::PowerLoss(UnsyncedDataLossMode::DropToDurable));
         assert!(
-            raw_disk.read_file("/trap/data").expect("read").is_empty(),
+            raw_disk
+                .read_file("/trap/data", 64)
+                .expect("read")
+                .is_empty(),
             "durable data stayed un-updated despite false-success retry!"
         );
     }
@@ -1459,7 +1462,7 @@ fn fault_class_8_lying_fsync_probe_caught_by_audit_and_witness() {
         // After power loss, disk is back at size=1; presenting checkpoint to witness -> StaleTreeSize!
         let stale_cp = disk
             .reader_view()
-            .read_file("/log/public/checkpoint")
+            .read_file("/log/public/checkpoint", MAX_NOTE_BYTES)
             .expect("cp");
         let stale_vc = VerifiedTlogCore::verify_checkpoint_note(
             &Sha256Oracle,
@@ -1676,7 +1679,7 @@ fn fault_class_10_bitrot_single_bit_flip_and_read_eio() {
         let disk = SimDisk::from_snapshot(&snap);
         let cp_len = disk
             .reader_view()
-            .read_file("/log/public/checkpoint")
+            .read_file("/log/public/checkpoint", MAX_NOTE_BYTES)
             .expect("cp")
             .len();
         disk.flip_bit("/log/public/checkpoint", cp_len - 10, 3)
@@ -2315,7 +2318,7 @@ fn fault_class_16_signer_error_and_invalid_signature_rejected_before_publish() {
                 .expect("commit 0");
             let cp_before = disk
                 .reader_view()
-                .read_file("/log/public/checkpoint")
+                .read_file("/log/public/checkpoint", MAX_NOTE_BYTES)
                 .expect("cp before");
 
             rec.inject_fault(fault.clone());
@@ -2342,7 +2345,7 @@ fn fault_class_16_signer_error_and_invalid_signature_rejected_before_publish() {
             // public/checkpoint MUST remain untouched (bad note NEVER published!).
             let cp_after = disk
                 .reader_view()
-                .read_file("/log/public/checkpoint")
+                .read_file("/log/public/checkpoint", MAX_NOTE_BYTES)
                 .expect("cp after");
             assert_eq!(
                 cp_before, cp_after,
@@ -2613,7 +2616,7 @@ where
                     let bitrot_disk = SimDisk::from_snapshot(&disk.snapshot());
                     let cp_len = bitrot_disk
                         .reader_view()
-                        .read_file("/log/public/checkpoint")
+                        .read_file("/log/public/checkpoint", MAX_NOTE_BYTES)
                         .expect("cp")
                         .len();
                     bitrot_disk

@@ -7,16 +7,17 @@
 
 use std::env;
 use std::fmt;
-use std::fs;
+use std::fs::File;
 use std::path::Path;
 use std::process::ExitCode;
 
 use tlog_core::contract::{MerkleContract, PolicyAndWitnessContract};
-use tlog_core::spec::{Hash32, VerifierKey};
+use tlog_core::spec::{Hash32, VerifierKey, MAX_ENTRY_BYTES, MAX_NOTE_BYTES};
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{RealSignatureOracle, Sha256Oracle};
 use tlog_store::{
-    audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles, RealFs,
+    audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
+    read_at_most, RealFs,
 };
 
 const USAGE: &str = "\
@@ -387,8 +388,10 @@ fn parse_vkeys(raw_vkeys: &[String]) -> Result<Vec<VerifierKey>, CliError> {
     Ok(out)
 }
 
-fn read_bytes(path: &str, label: &str) -> Result<Vec<u8>, CliError> {
-    fs::read(path).map_err(|e| CliError::Verify(format!("failed to read {label} '{path}': {e}")))
+fn read_bytes(path: &str, label: &str, max_len: usize) -> Result<Vec<u8>, CliError> {
+    File::open(path)
+        .and_then(|file| read_at_most(file, max_len))
+        .map_err(|e| CliError::Verify(format!("failed to read {label} '{path}': {e}")))
 }
 
 fn hex_hash(hash: Hash32) -> String {
@@ -439,7 +442,7 @@ fn resolve_public_dir(log_dir: &str) -> Result<String, CliError> {
 
 fn cmd_checkpoint(args: &CheckpointArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
-    let cp_bytes = read_bytes(&args.checkpoint, "checkpoint")?;
+    let cp_bytes = read_bytes(&args.checkpoint, "checkpoint", MAX_NOTE_BYTES)?;
     let verified = VerifiedTlogCore::verify_checkpoint_note(
         &Sha256Oracle,
         &RealSignatureOracle,
@@ -464,7 +467,7 @@ fn cmd_checkpoint(args: &CheckpointArgs) -> Result<(), CliError> {
 
 fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
-    let cp_bytes = read_bytes(&args.checkpoint, "checkpoint")?;
+    let cp_bytes = read_bytes(&args.checkpoint, "checkpoint", MAX_NOTE_BYTES)?;
     let verified = VerifiedTlogCore::verify_checkpoint_note(
         &Sha256Oracle,
         &RealSignatureOracle,
@@ -474,7 +477,7 @@ fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::Verify(format!("checkpoint verification failed: {e:?}")))?;
 
-    let entry_bytes = read_bytes(&args.entry, "entry")?;
+    let entry_bytes = read_bytes(&args.entry, "entry", MAX_ENTRY_BYTES)?;
     let leaf_hash = VerifiedTlogCore::leaf_hash(&Sha256Oracle, &entry_bytes)
         .map_err(|e| CliError::Verify(format!("failed to hash entry: {e:?}")))?;
 
@@ -511,8 +514,8 @@ fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
 
 fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
-    let old_bytes = read_bytes(&args.old_checkpoint, "old checkpoint")?;
-    let new_bytes = read_bytes(&args.new_checkpoint, "new checkpoint")?;
+    let old_bytes = read_bytes(&args.old_checkpoint, "old checkpoint", MAX_NOTE_BYTES)?;
+    let new_bytes = read_bytes(&args.new_checkpoint, "new checkpoint", MAX_NOTE_BYTES)?;
 
     let old_cp = VerifiedTlogCore::verify_checkpoint_note(
         &Sha256Oracle,
