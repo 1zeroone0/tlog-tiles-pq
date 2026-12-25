@@ -8,6 +8,7 @@
 //! Implementation modules live beside these locked files and may not alter them.
 
 pub mod contract;
+pub mod frontier;
 pub mod merkle;
 pub mod policy_witness;
 pub mod spec;

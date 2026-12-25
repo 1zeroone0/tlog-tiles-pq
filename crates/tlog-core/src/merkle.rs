@@ -135,7 +135,7 @@ proof fn lemma_lp2_unique(n: nat, k: nat)
 // ---------------------------------------------------------------------------
 
 /// `0x01 || a || b == 0x01 || c || d` forces `a == c && b == d` (both halves are 32 bytes).
-proof fn lemma_node_preimage_injective(a: Hash32, b: Hash32, c: Hash32, d: Hash32)
+pub(crate) proof fn lemma_node_preimage_injective(a: Hash32, b: Hash32, c: Hash32, d: Hash32)
     requires
         spec_node_preimage(a, b) == spec_node_preimage(c, d),
     ensures
@@ -156,7 +156,7 @@ proof fn lemma_node_preimage_injective(a: Hash32, b: Hash32, c: Hash32, d: Hash3
     assert(b.0 =~= d.0);
 }
 
-proof fn lemma_collision_mono(
+pub(crate) proof fn lemma_collision_mono(
     a: Set<Seq<u8>>,
     b: Set<Seq<u8>>,
     a2: Set<Seq<u8>>,
@@ -509,7 +509,7 @@ proof fn lemma_frontier_agree(s1: Seq<Hash32>, s2: Seq<Hash32>, lo: nat, hi: nat
 }
 
 /// Right-to-left fold of the canonical peaks is the RFC 9162 Merkle Tree Hash of the range.
-proof fn lemma_frontier_fold(lh: Seq<Hash32>, lo: nat, hi: nat)
+pub(crate) proof fn lemma_frontier_fold(lh: Seq<Hash32>, lo: nat, hi: nat)
     requires
         lo <= hi,
         hi <= lh.len(),
@@ -618,6 +618,92 @@ proof fn lemma_frontier_last_peak(lh: Seq<Hash32>, lo: nat, hi: nat, s: nat, c: 
     }
 }
 
+/// `frontier` is the canonical frontier of exactly these leaves.
+pub open spec fn spec_frontier_tracks(frontier: Frontier, leaves: Seq<Hash32>) -> bool {
+    &&& frontier.tree_size as nat == leaves.len()
+    &&& frontier.hashes@ == spec_frontier(leaves, 0, leaves.len())
+}
+
+/// Number of canonical peaks of an `n`-leaf tree: one per one-bit of `n`.
+/// Seven leaves have three peaks, over 4, 2 and 1 leaves.
+pub open spec fn spec_peak_count(n: nat) -> nat
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        n % 2 + spec_peak_count(n / 2)
+    }
+}
+
+/// Splitting off the largest peak removes exactly one one-bit.
+pub(crate) proof fn lemma_peak_count_split(k: nat, rest: nat)
+    requires
+        spec_is_pow2(k),
+        rest < k,
+    ensures
+        spec_peak_count(k + rest) == 1 + spec_peak_count(rest),
+    decreases k,
+{
+    if k == 1 {
+        assert(spec_peak_count(1) == 1 + spec_peak_count(0));
+    } else {
+        lemma_peak_count_split(k / 2, rest / 2);
+        assert((k + rest) / 2 == k / 2 + rest / 2);
+    }
+}
+
+proof fn lemma_peak_count_positive(n: nat)
+    requires
+        n > 0,
+    ensures
+        spec_peak_count(n) >= 1,
+    decreases n,
+{
+    if n > 1 {
+        lemma_peak_count_positive(n / 2);
+    }
+}
+
+/// A size that is not a power of two is its largest peak `k` plus a smaller, nonempty rest.
+pub(crate) proof fn lemma_largest_peak(n: nat) -> (k: nat)
+    requires
+        n > 0,
+        !spec_is_pow2(n),
+    ensures
+        k == spec_lp2(n),
+        0 < k < n,
+        n - k < k,
+        spec_peak_count(n) == 1 + spec_peak_count((n - k) as nat),
+        spec_peak_count((n - k) as nat) >= 1,
+{
+    lemma_lp2_props(n);
+    let k = spec_lp2(n);
+    lemma_pow2_double(k);
+    lemma_peak_count_split(k, (n - k) as nat);
+    lemma_peak_count_positive((n - k) as nat);
+    k
+}
+
+/// `spec_peak_count` counts the peaks of `spec_frontier`.
+pub(crate) proof fn lemma_frontier_peak_count(leaves: Seq<Hash32>, lo: nat, hi: nat)
+    requires
+        lo <= hi <= leaves.len(),
+    ensures
+        spec_frontier(leaves, lo, hi).len() == spec_peak_count((hi - lo) as nat),
+    decreases hi - lo,
+{
+    let n = (hi - lo) as nat;
+    if n > 0 {
+        if spec_is_pow2(n) {
+            lemma_peak_count_split(n, 0);
+        } else {
+            let k = lemma_largest_peak(n);
+            lemma_frontier_peak_count(leaves, lo + k, hi);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exec helpers
 // ---------------------------------------------------------------------------
@@ -637,7 +723,7 @@ fn hash_node<H: HashOracle>(hasher: &H, left: &Hash32, right: &Hash32) -> (out: 
     hasher.sha256(buf.as_slice())
 }
 
-fn hash_eq(a: &Hash32, b: &Hash32) -> (r: bool)
+pub(crate) fn hash_eq(a: &Hash32, b: &Hash32) -> (r: bool)
     ensures
         r == (*a == *b),
 {
@@ -812,12 +898,17 @@ fn consistency_sub_exec<H: HashOracle>(
 }
 
 /// Folds canonical peaks right-to-left into the tree root.
-fn fold_peaks<H: HashOracle>(hasher: &H, peaks: &[Hash32]) -> (root: Hash32)
-    requires
-        peaks@.len() >= 1,
+pub(crate) fn fold_peaks<H: HashOracle>(hasher: &H, peaks: &[Hash32]) -> (root: Hash32)
     ensures
         root == spec_frontier_root(peaks@),
 {
+    if peaks.is_empty() {
+        let empty: [u8; 0] = [];
+        proof {
+            assert(empty@ =~= Seq::empty());
+        }
+        return hasher.sha256(&empty);
+    }
     let mut i: usize = peaks.len() - 1;
     let mut root = peaks[i];
     while i > 0
@@ -838,6 +929,121 @@ fn fold_peaks<H: HashOracle>(hasher: &H, peaks: &[Hash32]) -> (root: Hash32)
         assert(peaks@.subrange(0, peaks@.len() as int) =~= peaks@);
     }
     root
+}
+
+/// The frontier after appending `leaf_hash`, and its root.
+///
+/// Only the peak *count* is required, because that is all the indexing relies on. What the new
+/// peaks mean depends on the old ones, so that part of the contract is conditional on the leaves.
+///
+/// Returns a new value rather than editing in place: `hasher` is foreign code, and if it panics
+/// halfway through the merges the caller must not be left with half-merged peaks.
+pub(crate) fn frontier_next<H: HashOracle>(
+    hasher: &H,
+    frontier: &Frontier,
+    leaf_hash: Hash32,
+) -> (res: Result<(Frontier, Hash32), AppendError>)
+    requires
+        frontier.hashes@.len() == spec_peak_count(frontier.tree_size as nat),
+    ensures
+        match res {
+            Err(e) => e == AppendError::TreeSizeOverflow && frontier.tree_size == u64::MAX,
+            Ok((next, root)) => {
+                &&& next.tree_size == frontier.tree_size + 1
+                &&& next.hashes@.len() == spec_peak_count(next.tree_size as nat)
+                &&& root == spec_frontier_root(next.hashes@)
+                &&& forall|leaves: Seq<Hash32>| #[trigger]
+                    spec_frontier_tracks(*frontier, leaves) ==> {
+                        &&& spec_frontier_tracks(next, leaves.push(leaf_hash))
+                        &&& root == spec_root(leaves.push(leaf_hash))
+                    }
+            },
+        },
+{
+    if frontier.tree_size == u64::MAX {
+        return Err(AppendError::TreeSizeOverflow);
+    }
+    let ghost n = frontier.tree_size as nat;
+    // Merge the pending subtree `h` (covering the last `c` leaves) with every equal-sized
+    // trailing peak: one merge per trailing one-bit of the old tree size.
+    let ghost mut c: nat = 1;
+    let mut size = frontier.tree_size;
+    let mut hashes = frontier.hashes.clone();
+    let mut h = leaf_hash;
+    proof {
+        assert(size as nat * 1 == size as nat);
+        assert(hashes@ =~= frontier.hashes@);
+    }
+    while size % 2 == 1
+        invariant
+            frontier.tree_size as nat == n,
+            n < u64::MAX,
+            hashes@.len() == spec_peak_count(size as nat),
+            spec_peak_count(size as nat + 1) == spec_peak_count(n + 1),
+            spec_is_pow2(c),
+            size as nat * c + c == n + 1,
+            forall|leaves: Seq<Hash32>| #[trigger]
+                spec_frontier_tracks(*frontier, leaves) ==> {
+                    &&& hashes@ == spec_frontier(leaves, 0, size as nat * c)
+                    &&& h == spec_mth(leaves.push(leaf_hash), (n + 1 - c) as nat, n + 1)
+                },
+        decreases size,
+    {
+        let ghost covered = size as nat * c;
+        proof {
+            assert(covered >= c) by (nonlinear_arith)
+                requires
+                    covered == size as nat * c,
+                    size >= 1,
+            ;
+            assert((size / 2) as nat * (2 * c) == size as nat * c - c) by (nonlinear_arith)
+                requires
+                    size % 2 == 1,
+            ;
+            lemma_pow2_double(c);
+        }
+        let last = hashes.len() - 1;
+        let peak = hashes[last];
+        hashes.truncate(last);
+        h = hash_node(hasher, &peak, &h);
+        proof {
+            let lo = (covered - c) as nat;
+            assert forall|leaves: Seq<Hash32>| #[trigger]
+                spec_frontier_tracks(*frontier, leaves) implies {
+                &&& hashes@ == spec_frontier(leaves, 0, lo)
+                &&& h == spec_mth(leaves.push(leaf_hash), lo, n + 1)
+            } by {
+                let new_leaves = leaves.push(leaf_hash);
+                lemma_frontier_last_peak(leaves, 0, covered, size as nat, c);
+                assert(hashes@ =~= spec_frontier(leaves, 0, lo));
+                lemma_mth_agree(leaves, new_leaves, lo, covered);
+                lemma_mth_split(new_leaves, lo, c, n + 1);
+            }
+            c = 2 * c;
+        }
+        size /= 2;
+    }
+    hashes.push(h);
+    let root = fold_peaks(hasher, hashes.as_slice());
+    let next = Frontier { tree_size: frontier.tree_size + 1, hashes };
+    proof {
+        let s = (size + 1) as nat;
+        assert(s * c == size as nat * c + c) by (nonlinear_arith)
+            requires
+                s == size + 1,
+        ;
+        assert forall|leaves: Seq<Hash32>| #[trigger]
+            spec_frontier_tracks(*frontier, leaves) implies {
+            &&& spec_frontier_tracks(next, leaves.push(leaf_hash))
+            &&& root == spec_root(leaves.push(leaf_hash))
+        } by {
+            let new_leaves = leaves.push(leaf_hash);
+            lemma_frontier_last_peak(new_leaves, 0, n + 1, s, c);
+            lemma_frontier_agree(leaves, new_leaves, 0, (n + 1 - c) as nat);
+            lemma_frontier_fold(new_leaves, 0, n + 1);
+        }
+    }
+    Ok((next, root))
 }
 
 // ---------------------------------------------------------------------------
@@ -993,87 +1199,27 @@ impl MerkleContract for VerifiedTlogCore {
         leaf_hash: Hash32,
         Ghost(leaf_hashes): Ghost<Seq<Hash32>>,
     ) -> (res: Result<Hash32, AppendError>) {
-        if frontier.tree_size == u64::MAX {
-            return Err(AppendError::TreeSizeOverflow);
-        }
-        let ghost n = leaf_hashes.len();
-        let ghost new_leaves = leaf_hashes.push(leaf_hash);
-        // Merge the pending subtree `h` (covering the last `c` leaves) with every equal-sized
-        // trailing peak: one merge per trailing one-bit of the old tree size.
-        let ghost mut c: nat = 1;
-        let mut size = frontier.tree_size;
-        let mut h = leaf_hash;
         proof {
-            assert(size as nat * 1 == size as nat);
+            lemma_frontier_peak_count(leaf_hashes, 0, leaf_hashes.len());
+            assert(spec_frontier_tracks(*frontier, leaf_hashes));
         }
-        while size % 2 == 1
-            invariant
-                n == leaf_hashes.len(),
-                n < u64::MAX,
-                new_leaves == leaf_hashes.push(leaf_hash),
-                frontier.tree_size as nat == n,
-                spec_is_pow2(c),
-                size as nat * c + c == n + 1,
-                frontier.hashes@ == spec_frontier(leaf_hashes, 0, size as nat * c),
-                h == spec_mth(new_leaves, (n + 1 - c) as nat, n + 1),
-            decreases size,
-        {
-            let ghost covered = size as nat * c;
-            proof {
-                assert(covered >= c) by (nonlinear_arith)
-                    requires
-                        covered == size as nat * c,
-                        size >= 1,
-                ;
-                lemma_pow2_double(c);
-                lemma_frontier_last_peak(leaf_hashes, 0, covered, size as nat, c);
-            }
-            let last = frontier.hashes.len() - 1;
-            let peak = frontier.hashes[last];
-            frontier.hashes.truncate(last);
-            proof {
-                let lo = (covered - c) as nat;
-                assert(frontier.hashes@ =~= spec_frontier(leaf_hashes, 0, lo));
-                lemma_mth_agree(leaf_hashes, new_leaves, lo, covered);
-                lemma_mth_split(new_leaves, lo, c, n + 1);
-            }
-            h = hash_node(hasher, &peak, &h);
-            proof {
-                assert((size / 2) as nat * (2 * c) == size as nat * c - c) by (nonlinear_arith)
-                    requires
-                        size % 2 == 1,
-                ;
-                c = 2 * c;
-            }
-            size /= 2;
-        }
-        proof {
-            let s = (size + 1) as nat;
-            assert(s * c == size as nat * c + c) by (nonlinear_arith)
-                requires
-                    s == size + 1,
-            ;
-            lemma_frontier_last_peak(new_leaves, 0, n + 1, s, c);
-            lemma_frontier_agree(leaf_hashes, new_leaves, 0, (n + 1 - c) as nat);
-            lemma_frontier_fold(new_leaves, 0, n + 1);
-        }
-        frontier.hashes.push(h);
-        frontier.tree_size += 1;
-        Ok(fold_peaks(hasher, frontier.hashes.as_slice()))
+        let (next, root) = frontier_next(hasher, frontier, leaf_hash)?;
+        *frontier = next;
+        Ok(root)
     }
 }
 
 } // verus!
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Stock-Rust differential tests of the exec paths against an independent RFC 9162
     //! reference written directly from the recursive definitions (`MTH`, `PATH`, `SUBPROOF`).
     //! The hasher is a deterministic non-cryptographic stand-in: only tree structure is tested.
 
     use super::*;
 
-    struct ToyHasher;
+    pub(crate) struct ToyHasher;
 
     impl HashOracle for ToyHasher {
         fn sha256(&self, data: &[u8]) -> Hash32 {
@@ -1107,16 +1253,16 @@ mod tests {
 
     } // verus!
 
-    fn leaf(i: usize) -> Hash32 {
+    pub(crate) fn leaf(i: usize) -> Hash32 {
         let entry = (i as u64).to_be_bytes();
         VerifiedTlogCore::leaf_hash(&ToyHasher, &entry).expect("small entry")
     }
 
-    fn leaves(n: usize) -> Vec<Hash32> {
+    pub(crate) fn leaves(n: usize) -> Vec<Hash32> {
         (0..n).map(leaf).collect()
     }
 
-    fn node(left: &Hash32, right: &Hash32) -> Hash32 {
+    pub(crate) fn node(left: &Hash32, right: &Hash32) -> Hash32 {
         let mut buf = vec![1u8];
         buf.extend_from_slice(&left.0);
         buf.extend_from_slice(&right.0);
@@ -1131,7 +1277,7 @@ mod tests {
         k
     }
 
-    fn mth(d: &[Hash32]) -> Hash32 {
+    pub(crate) fn mth(d: &[Hash32]) -> Hash32 {
         match d.len() {
             0 => ToyHasher.sha256(&[]),
             1 => d[0],
