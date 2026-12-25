@@ -36,6 +36,9 @@ jobs:
       - name: Run contract pins, escape-hatch scan, fmt, clippy, and stock workspace tests
         run: ./scripts/check.sh --stock-only
 
+      - name: Run the demo, which fails if one of its cheats works
+        run: cargo run --example demo
+
       - name: Run live interop tests with Go filippo.io/torchwood v0.11.0 and its witness
         run: cargo test -p tlog-crypto -p tlog-publish -- --ignored
 
