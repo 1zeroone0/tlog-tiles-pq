@@ -36,6 +36,20 @@ jobs:
       - name: Run live Rust -> Go filippo.io/torchwood v0.11.0 interop test
         run: cargo test -p tlog-crypto -- --ignored
 
+  advisories:
+    name: RustSec advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Check Cargo.lock against the RustSec database
+        run: cargo audit
+
   verus-proofs:
     name: Verus formal verification + non-vacuity sentinel
     runs-on: ubuntu-latest

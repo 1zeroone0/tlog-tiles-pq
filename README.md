@@ -16,7 +16,7 @@ A C2SP [`tlog-tiles`](https://c2sp.org/tlog-tiles) transparency log in Rust with
 | Crate | What it does |
 |---|---|
 | [`tlog-core`](crates/tlog-core) | Pure sans-IO Verus-verified Merkle verifier, frontier append, C2SP tile/bundle/note codecs, and policy-bound witness state machine. |
-| [`tlog-crypto`](crates/tlog-crypto) | Trusted SHA-256, Ed25519 (`ed25519-dalek` 3.0), pure-Rust ML-DSA-44 (`fips204 = "=0.5.0"`), hybrid signer, and Go `torchwood v0.11.0` interop tests. |
+| [`tlog-crypto`](crates/tlog-crypto) | Trusted SHA-256, Ed25519 (`ed25519-dalek` 3.0), pure-Rust ML-DSA-44 (`fips204 = "=0.5.2"`), hybrid signer, and Go `torchwood v0.11.0` interop tests. |
 | [`tlog-store`](crates/tlog-store) | `StoreFs` trait + `cap-std` confined `RealFs` (zero `unsafe`), 6-step roll-forward commit store (`staging/` outside `public/`), O(log n) recovery, and untrusted tile-based proof builder (self-checked by `tlog-core`). |
 | [`tlog-dst`](crates/tlog-dst) | Seeded `SimDisk` (separate volatile page cache vs. durable platter), 16 fault classes, exhaustive boundary crashes, real PQ + fast multi-seed runs (`TLOG_DST_SEEDS` / `TLOG_DST_PQ_SEEDS`), and `1..=600` differential proof checks. |
 | [`verify-proof`](crates/verify-proof) | Standalone offline CLI (`checkpoint`, `inclusion`, `consistency`, `audit-dir`) with no third-party CLI dependencies. |
