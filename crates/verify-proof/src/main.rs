@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use tlog_core::contract::{MerkleContract, PolicyAndWitnessContract};
-use tlog_core::spec::{Hash32, VerifierKey, MAX_ENTRY_BYTES, MAX_NOTE_BYTES};
+use tlog_core::spec::{Hash32, VerifiedCheckpoint, VerifierKey, MAX_ENTRY_BYTES, MAX_NOTE_BYTES};
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{RealSignatureOracle, Sha256Oracle};
 use tlog_store::{
@@ -394,6 +394,33 @@ fn read_bytes(path: &str, label: &str, max_len: usize) -> Result<Vec<u8>, CliErr
         .map_err(|e| CliError::Verify(format!("failed to read {label} '{path}': {e}")))
 }
 
+/// Reads a checkpoint and checks its signatures, its origin and, for an empty log, its root.
+///
+/// At any other size the root is checked by the inclusion or consistency proof that uses it. An
+/// empty log has no such proof, so its one valid root, `SHA-256("")`, is checked here.
+fn load_checkpoint(
+    path: &str,
+    label: &str,
+    origin: &str,
+    vkeys: &[VerifierKey],
+) -> Result<VerifiedCheckpoint<Sha256Oracle, RealSignatureOracle>, CliError> {
+    let bytes = read_bytes(path, label, MAX_NOTE_BYTES)?;
+    let verified = VerifiedTlogCore::verify_checkpoint_note(
+        &Sha256Oracle,
+        &RealSignatureOracle,
+        &bytes,
+        origin.as_bytes(),
+        vkeys,
+    )
+    .map_err(|e| CliError::Verify(format!("{label} verification failed: {e:?}")))?;
+    if verified.tree_size() == 0 && verified.root_hash() != Sha256Oracle::digest(&[]) {
+        return Err(CliError::Verify(format!(
+            "{label} is for an empty log, but its root is not SHA-256(\"\")"
+        )));
+    }
+    Ok(verified)
+}
+
 fn hex_hash(hash: Hash32) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(hash.0.len() * 2);
@@ -442,15 +469,7 @@ fn resolve_public_dir(log_dir: &str) -> Result<String, CliError> {
 
 fn cmd_checkpoint(args: &CheckpointArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
-    let cp_bytes = read_bytes(&args.checkpoint, "checkpoint", MAX_NOTE_BYTES)?;
-    let verified = VerifiedTlogCore::verify_checkpoint_note(
-        &Sha256Oracle,
-        &RealSignatureOracle,
-        &cp_bytes,
-        args.origin.as_bytes(),
-        &vkeys,
-    )
-    .map_err(|e| CliError::Verify(format!("checkpoint verification failed: {e:?}")))?;
+    let verified = load_checkpoint(&args.checkpoint, "checkpoint", &args.origin, &vkeys)?;
 
     let origin = String::from_utf8_lossy(verified.origin());
     let root_hex = hex_hash(verified.root_hash());
@@ -467,15 +486,7 @@ fn cmd_checkpoint(args: &CheckpointArgs) -> Result<(), CliError> {
 
 fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
-    let cp_bytes = read_bytes(&args.checkpoint, "checkpoint", MAX_NOTE_BYTES)?;
-    let verified = VerifiedTlogCore::verify_checkpoint_note(
-        &Sha256Oracle,
-        &RealSignatureOracle,
-        &cp_bytes,
-        args.origin.as_bytes(),
-        &vkeys,
-    )
-    .map_err(|e| CliError::Verify(format!("checkpoint verification failed: {e:?}")))?;
+    let verified = load_checkpoint(&args.checkpoint, "checkpoint", &args.origin, &vkeys)?;
 
     let entry_bytes = read_bytes(&args.entry, "entry", MAX_ENTRY_BYTES)?;
     let leaf_hash = VerifiedTlogCore::leaf_hash(&Sha256Oracle, &entry_bytes)
@@ -514,26 +525,8 @@ fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
 
 fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&args.vkeys)?;
-    let old_bytes = read_bytes(&args.old_checkpoint, "old checkpoint", MAX_NOTE_BYTES)?;
-    let new_bytes = read_bytes(&args.new_checkpoint, "new checkpoint", MAX_NOTE_BYTES)?;
-
-    let old_cp = VerifiedTlogCore::verify_checkpoint_note(
-        &Sha256Oracle,
-        &RealSignatureOracle,
-        &old_bytes,
-        args.origin.as_bytes(),
-        &vkeys,
-    )
-    .map_err(|e| CliError::Verify(format!("old checkpoint verification failed: {e:?}")))?;
-
-    let new_cp = VerifiedTlogCore::verify_checkpoint_note(
-        &Sha256Oracle,
-        &RealSignatureOracle,
-        &new_bytes,
-        args.origin.as_bytes(),
-        &vkeys,
-    )
-    .map_err(|e| CliError::Verify(format!("new checkpoint verification failed: {e:?}")))?;
+    let old_cp = load_checkpoint(&args.old_checkpoint, "old checkpoint", &args.origin, &vkeys)?;
+    let new_cp = load_checkpoint(&args.new_checkpoint, "new checkpoint", &args.origin, &vkeys)?;
 
     let mut witness = VerifiedTlogCore::witness_init(
         &Sha256Oracle,

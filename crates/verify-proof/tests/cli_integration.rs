@@ -413,6 +413,39 @@ fn oversized_checkpoint_is_refused_at_the_size_limit() {
     );
 }
 
+#[test]
+fn empty_log_checkpoint_must_carry_the_empty_root() {
+    let tmp = TempDir::new("empty-root");
+    let origin = "example.com/log";
+    let key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), [0x22; 32]).expect("key");
+    let vkey = key.vkey();
+    let signer = HybridCheckpointSigner::new(None, key).expect("signer");
+
+    let verify = |name: &str, root: Hash32| {
+        let note = signer
+            .sign_checkpoint(origin.as_bytes(), 0, root, 1)
+            .expect("sign");
+        let path = tmp.path().join(name);
+        fs::write(&path, note).expect("write checkpoint");
+        run_cli(&[
+            "checkpoint",
+            "--origin",
+            origin,
+            "--vkey",
+            &vkey,
+            "--checkpoint",
+            path.to_str().expect("utf8 path"),
+        ])
+    };
+
+    let good = verify("good", Sha256Oracle::digest(&[]));
+    assert!(good.status.success(), "stderr={}", stderr_str(&good));
+
+    // The signature is genuine. Only the root is impossible for an empty log.
+    let bad = verify("bad", Hash32([0x07; 32]));
+    assert_eq!(bad.status.code(), Some(1), "stdout={}", stdout_str(&bad));
+}
+
 fn extract_json_string_after(doc: &str, anchor: &str, field: &str) -> String {
     let start = doc
         .find(anchor)
