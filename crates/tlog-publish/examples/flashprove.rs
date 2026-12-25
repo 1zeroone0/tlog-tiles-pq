@@ -6,10 +6,10 @@
 //! ```
 //!
 //! With [FlashProve](https://github.com/anthropics/FlashProve), whoever serves a language model can
-//! show how near a reply lies to weights that were fixed ahead. That is only worth something if the
-//! client has the right commitments to these weights. Its client guide says to take them "from a
-//! voucher, not from the provider, ahead and the same as all clients", and adds: "Whoever gives you
-//! these can make any yes."
+//! show that a group of replies lies near the choices of a model whose weights were fixed ahead. That
+//! is only worth something if the client has the right commitments to these weights. Its client guide
+//! says to take them "from a voucher, not from the provider, ahead and the same as all clients", and
+//! adds: "Whoever gives you these can make any yes."
 //!
 //! Here the provider logs them, and may then hand them out itself:
 //!

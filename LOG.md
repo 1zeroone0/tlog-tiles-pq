@@ -62,3 +62,38 @@ Addressed every actionable finding from cold-context Neon 4 + Fable 5.2 reviews:
 - **Expanded PQ fault coverage:** Generalized the 16-fault randomized DST harness to run **32 seeds with real `RealHybridSigner` (Ed25519 + FIPS 204 ML-DSA-44 `0x06`) + `RealSignatureOracle`** alongside the 256 fast seeds (both configurable via `TLOG_DST_PQ_SEEDS` / `TLOG_DST_SEEDS`).
 - **De-hardcoded `scripts/check.sh` & added hosted GitHub Actions CI (`.github/workflows/ci.yml`):** CI now publicly verifies both stock Rust + live Go `filippo.io/torchwood v0.11.0` interop AND pinned Verus `0.2026.10.18.7d82994` (`270 verified, 0 errors` + exact-1-error non-vacuity sentinel).
 - **Linux CI catch (`cap-std` `O_PATH` -> `EBADF`):** First Ubuntu CI run caught that `cap_std::fs::Dir::open_dir`/`try_clone` opens directory fds with `O_PATH` on Linux (where `flock`/`fsync` return `EBADF`, whereas macOS succeeded). Fixed `open_dir_as_file` to use `Dir::open(rel)` (`O_RDONLY` via `openat2(RESOLVE_BENEATH)`).
+
+## 2026-12-24 — Hardening, `tlog-publish`, and Three Opus 5.6 Reviews (Unreleased)
+
+Bugs by what found them. Each reviewer was an Opus 5.6 agent that had not seen the work before. The commit messages have the fixes in detail and the rejected alternatives.
+
+**Checking the code against its claims**
+
+- **Memory from a signed number:** `audit-dir` reserved memory for every tile that a checkpoint claimed. A signed note claiming 2^62 entries aborted the process.
+- **Empty log with a made-up root:** `verify-proof checkpoint` printed OK. The pinned contract allows it, so the callers check that root now.
+- **Rewritten history signed after a lost checkpoint:** recovery rebuilt the log from its entries alone. With "FAIL" changed to "PASS" and the checkpoint deleted, it signed the new version. Entries must match the tiles now.
+- **Statements that contradict each other:** the store signed a larger tree with an earlier time than its last one. In C2SP, a signature claims that its tree is the largest at its time.
+- **Precondition erased in stock Rust:** `frontier_append` with too few peaks panicked, and with wrong ones returned a wrong root. `VerifiedFrontier` checks them at run time.
+- **Folder not synced after a kill:** a process killed between creating the log's folder and syncing its parent left a folder that a later power loss could remove, after the log had signed.
+
+**Planted bugs**
+
+- **Random crashes that came too early:** they were drawn from the first 14 system calls of an append, so none of 943 hit the publishing of a checkpoint, and a recovery that deleted files too early passed. They are drawn from all calls now.
+- **Gate that could be talked around:** six of eight planted spellings of `cfg` got past `check.sh`. A second Verus run replayed old output and proved nothing.
+- **Proof checked against itself:** the builder of inclusion proofs took the root from the same tiles as the proof, so a damaged tile could pass. No test noticed when the check was removed.
+
+**Review of the store**
+
+- **Second history after a lost checkpoint:** the first fix still guessed that a log without a checkpoint was new. With one bundle and its tile lost as well, it started again from zero. Creating a log signs its empty tree now, so a missing checkpoint always means damage.
+- **Damage copied into published files:** an append built new tiles from a damaged one and noticed only afterwards.
+- **Time never compared:** a signer with its own clock could return another time than the store had asked for.
+
+**Reviews of `verify-proof` and `tlog-publish`**
+
+- **"Yes" to a file named `-h`:** any argument `-h` printed the usage and exited with 0, the code for "verified".
+- **Claim that was too strong:** a valid result was said to show that the witnesses had not seen the result before. Logging a new prediction, and then the old result again, passes every check. The documentation claims less now, and the demo shows it.
+- **Half a proof:** a kill or a full disk while the proof was written left a partial file that every later run refused to replace.
+- **Files of the user deleted:** opening a log emptied `staging/`, also in a folder that was no log.
+- **Log blocked until 2099:** one run with a wrong clock made the store refuse every earlier time. The clocks of the witnesses are compared first now.
+- **Entry hidden by a flipped bit:** the search for an existing entry trusted the tiles, so the entry was logged twice. The search must give the signed root now.
+- **3.1 GB for a 0.5 MB policy:** each group copied the keys of its members.
