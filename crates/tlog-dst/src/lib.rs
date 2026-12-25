@@ -163,8 +163,8 @@ impl RealHybridSigner {
         rng.fill_bytes(&mut ed_seed);
         rng.fill_bytes(&mut pq_seed);
 
-        let ed = Ed25519Key::from_seed(ed_name.to_vec(), ed_seed).expect("valid Ed25519 key");
-        let pq = MlDsa44Key::from_seed(pq_name.to_vec(), pq_seed).expect("valid ML-DSA-44 key");
+        let ed = Ed25519Key::from_seed(ed_name.to_vec(), &ed_seed).expect("valid Ed25519 key");
+        let pq = MlDsa44Key::from_seed(pq_name.to_vec(), &pq_seed).expect("valid ML-DSA-44 key");
         let hybrid = HybridCheckpointSigner::new(Some(ed), pq).expect("valid hybrid signer");
         let vkeys = hybrid.verifier_keys();
         Self {

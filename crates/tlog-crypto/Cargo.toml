@@ -12,6 +12,7 @@ tlog-core.workspace = true
 sha2.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 serde.workspace = true

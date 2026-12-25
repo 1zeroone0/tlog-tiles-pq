@@ -8,6 +8,17 @@
 //! - Deterministic seed-based signers [`Ed25519Key`], [`MlDsa44Key`], and
 //!   [`HybridCheckpointSigner`] that self-verify every emitted checkpoint through
 //!   `VerifiedTlogCore::verify_checkpoint_note`.
+//!
+//! # Secrets
+//!
+//! Both private key types erase their memory when dropped, and the build fails if a dependency
+//! stops doing so. Seeds are taken by reference and never stored, so erasing them is up to the
+//! caller. Copies that the compiler makes when it moves a key are not erased.
+//!
+//! Signing is deterministic for both algorithms: the same key and message give the same bytes. The
+//! tests need that, to compare with Go and to replay crashes. FIPS 204 allows it but prefers fresh
+//! randomness for ML-DSA, which protects a key on hardware that an attacker can glitch or measure.
+//! For that, use [`MlDsa44Key::sign_raw_with_seed`].
 
 use std::fmt;
 
@@ -24,6 +35,13 @@ use tlog_core::spec::{
     SIG_TYPE_ML_DSA_44_CHECKPOINT_COSIG,
 };
 use tlog_core::VerifiedTlogCore;
+use zeroize::ZeroizeOnDrop;
+
+const _: () = {
+    const fn erased_on_drop<T: ZeroizeOnDrop>() {}
+    erased_on_drop::<ed25519_dalek::SigningKey>();
+    erased_on_drop::<ml_dsa_44::PrivateKey>();
+};
 
 /// Errors returned by `tlog-crypto` key construction and checkpoint signing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +248,6 @@ pub fn format_vkey(vk: &VerifierKey) -> String {
 }
 
 /// Ed25519 (`0x01`) note signing key with deterministic seed construction.
-#[derive(Clone)]
 pub struct Ed25519Key {
     signing_key: Box<ed25519_dalek::SigningKey>,
     verifier_key: VerifierKey,
@@ -252,8 +269,8 @@ impl Ed25519Key {
     /// Deterministically derives an Ed25519 (`0x01`) key pair from a 32-byte RFC 8032 seed.
     ///
     /// Validates `key_name` and the resulting vkey through `VerifiedTlogCore::parse_vkey`.
-    pub fn from_seed(key_name: Vec<u8>, seed: [u8; 32]) -> Result<Self, CryptoError> {
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    pub fn from_seed(key_name: Vec<u8>, seed: &[u8; 32]) -> Result<Self, CryptoError> {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(seed);
         let public_key = signing_key.verifying_key().to_bytes().to_vec();
         let key_id = compute_key_id(&key_name, SignatureType::Ed25519, &public_key);
         let candidate = VerifierKey {
@@ -324,8 +341,8 @@ impl MlDsa44Key {
     ///
     /// Validates `cosigner_name` (1..=255 UTF-8 bytes, no spaces/`+`/control chars) and the
     /// resulting vkey through `VerifiedTlogCore::parse_vkey`.
-    pub fn from_seed(cosigner_name: Vec<u8>, seed: [u8; 32]) -> Result<Self, CryptoError> {
-        let (pk, private_key) = ml_dsa_44::KG::keygen_from_seed(&seed);
+    pub fn from_seed(cosigner_name: Vec<u8>, seed: &[u8; 32]) -> Result<Self, CryptoError> {
+        let (pk, private_key) = ml_dsa_44::KG::keygen_from_seed(seed);
         let public_key = pk.into_bytes().to_vec();
         let key_id = compute_key_id(
             &cosigner_name,

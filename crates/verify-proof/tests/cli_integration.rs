@@ -97,8 +97,8 @@ fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
     let log_root_str = log_root.to_str().expect("utf8 log root").to_string();
     let origin = "example.com/verify-proof-e2e";
 
-    let ed_key = Ed25519Key::from_seed(origin.as_bytes().to_vec(), [0x11; 32]).expect("ed key");
-    let pq_key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), [0x22; 32]).expect("pq key");
+    let ed_key = Ed25519Key::from_seed(origin.as_bytes().to_vec(), &[0x11; 32]).expect("ed key");
+    let pq_key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), &[0x22; 32]).expect("pq key");
     let store_signer = HybridStoreSigner::new(Some(ed_key), pq_key);
     let vkeys = store_signer.vkey_strings();
     assert_eq!(vkeys.len(), 2);
@@ -300,8 +300,8 @@ fn log_store_end_to_end_checkpoint_inclusion_consistency_and_audit() {
     );
 
     // Conflicting equivocated checkpoint at equal size (260) must exit non-zero.
-    let ed_key2 = Ed25519Key::from_seed(origin.as_bytes().to_vec(), [0x11; 32]).expect("ed key");
-    let pq_key2 = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), [0x22; 32]).expect("pq key");
+    let ed_key2 = Ed25519Key::from_seed(origin.as_bytes().to_vec(), &[0x11; 32]).expect("ed key");
+    let pq_key2 = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), &[0x22; 32]).expect("pq key");
     let equiv_signer =
         HybridCheckpointSigner::new(Some(ed_key2), pq_key2).expect("equivocation signer");
     let mut forged_root = receipt_260.root_hash;
@@ -395,7 +395,7 @@ fn oversized_checkpoint_is_refused_at_the_size_limit() {
     let file = fs::File::create(&path).expect("create");
     file.set_len(MAX_NOTE_BYTES as u64 + 1).expect("set_len");
 
-    let key = MlDsa44Key::from_seed(b"example.com/log".to_vec(), [0x22; 32]).expect("key");
+    let key = MlDsa44Key::from_seed(b"example.com/log".to_vec(), &[0x22; 32]).expect("key");
     let out = run_cli(&[
         "checkpoint",
         "--origin",
@@ -417,7 +417,7 @@ fn oversized_checkpoint_is_refused_at_the_size_limit() {
 fn empty_log_checkpoint_must_carry_the_empty_root() {
     let tmp = TempDir::new("empty-root");
     let origin = "example.com/log";
-    let key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), [0x22; 32]).expect("key");
+    let key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), &[0x22; 32]).expect("key");
     let vkey = key.vkey();
     let signer = HybridCheckpointSigner::new(None, key).expect("signer");
 

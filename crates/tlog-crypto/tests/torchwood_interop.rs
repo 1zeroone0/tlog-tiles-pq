@@ -187,13 +187,13 @@ fn go_torchwood_vkeys_and_seed_derivation_match_rust() {
         let seed = decode_hex32(&kv.seed_hex);
         match expected_type {
             SignatureType::Ed25519 => {
-                let k = Ed25519Key::from_seed(kv.name.as_bytes().to_vec(), seed)
+                let k = Ed25519Key::from_seed(kv.name.as_bytes().to_vec(), &seed)
                     .expect("Ed25519Key::from_seed");
                 assert_eq!(k.verifier_key(), &parsed);
                 assert_eq!(k.vkey(), kv.vkey);
             }
             SignatureType::MlDsa44CheckpointCosig => {
-                let k = MlDsa44Key::from_seed(kv.name.as_bytes().to_vec(), seed)
+                let k = MlDsa44Key::from_seed(kv.name.as_bytes().to_vec(), &seed)
                     .expect("MlDsa44Key::from_seed");
                 assert_eq!(k.verifier_key(), &parsed);
                 assert_eq!(k.vkey(), kv.vkey);
@@ -296,23 +296,23 @@ fn go_torchwood_cosigned_subtree_bytes_and_checkpoints_verify() {
 #[test]
 fn rust_signed_standalone_and_hybrid_checkpoints_roundtrip_and_determinism() {
     let origin = b"example.com/tlog-tiles-pq";
-    let ed_key = Ed25519Key::from_seed(origin.to_vec(), [0x11; 32]).expect("ed key");
-    let pq_key = MlDsa44Key::from_seed(origin.to_vec(), [0x22; 32]).expect("pq key");
+    let ed_key = || Ed25519Key::from_seed(origin.to_vec(), &[0x11; 32]).expect("ed key");
+    let pq_key = MlDsa44Key::from_seed(origin.to_vec(), &[0x22; 32]).expect("pq key");
     let pq_witness =
-        MlDsa44Key::from_seed(b"witness.example.com/pq-w2".to_vec(), [0x33; 32]).expect("wit key");
+        MlDsa44Key::from_seed(b"witness.example.com/pq-w2".to_vec(), &[0x33; 32]).expect("wit key");
 
     // Standalone 0x06 signer.
     let standalone = HybridCheckpointSigner::new(
         None,
-        MlDsa44Key::from_seed(origin.to_vec(), [0x22; 32]).unwrap(),
+        MlDsa44Key::from_seed(origin.to_vec(), &[0x22; 32]).unwrap(),
     )
     .expect("standalone signer");
     // Hybrid 0x01 + 0x06 signer.
-    let hybrid = HybridCheckpointSigner::new(Some(ed_key.clone()), pq_key).expect("hybrid signer");
+    let hybrid = HybridCheckpointSigner::new(Some(ed_key()), pq_key).expect("hybrid signer");
     // Multi-signer (0x01 + 0x06 log + 0x06 witness).
     let multi = HybridCheckpointSigner::from_signers(vec![
-        CheckpointSignerKey::Ed25519(ed_key),
-        CheckpointSignerKey::MlDsa44(MlDsa44Key::from_seed(origin.to_vec(), [0x22; 32]).unwrap()),
+        CheckpointSignerKey::Ed25519(ed_key()),
+        CheckpointSignerKey::MlDsa44(MlDsa44Key::from_seed(origin.to_vec(), &[0x22; 32]).unwrap()),
         CheckpointSignerKey::MlDsa44(pq_witness),
     ])
     .expect("multi signer");
@@ -369,8 +369,8 @@ fn rust_signed_standalone_and_hybrid_checkpoints_roundtrip_and_determinism() {
     }
 
     // Duplicate (key_name, key_id) self-collision must be rejected at construction.
-    let dup_a = MlDsa44Key::from_seed(origin.to_vec(), [0x55; 32]).unwrap();
-    let dup_b = MlDsa44Key::from_seed(origin.to_vec(), [0x55; 32]).unwrap();
+    let dup_a = MlDsa44Key::from_seed(origin.to_vec(), &[0x55; 32]).unwrap();
+    let dup_b = MlDsa44Key::from_seed(origin.to_vec(), &[0x55; 32]).unwrap();
     let err = HybridCheckpointSigner::from_signers(vec![
         CheckpointSignerKey::MlDsa44(dup_a),
         CheckpointSignerKey::MlDsa44(dup_b),
@@ -457,10 +457,10 @@ fn adversarial_rejections_bitflip_origin_zero_ts_extension_injection() {
 
     // 3. timestamp == 0 is rejected by signer, cosig encoder, AND note verifier (even with valid ML-DSA-44 sig!).
     let origin = b"example.com/tlog-tiles-pq";
-    let pq_key = MlDsa44Key::from_seed(origin.to_vec(), [0x44; 32]).unwrap();
+    let pq_key = MlDsa44Key::from_seed(origin.to_vec(), &[0x44; 32]).unwrap();
     let signer = HybridCheckpointSigner::new(
         None,
-        MlDsa44Key::from_seed(origin.to_vec(), [0x44; 32]).unwrap(),
+        MlDsa44Key::from_seed(origin.to_vec(), &[0x44; 32]).unwrap(),
     )
     .unwrap();
     let root = Sha256Oracle.sha256(b"zero-ts-test");
@@ -530,9 +530,9 @@ fn adversarial_rejections_bitflip_origin_zero_ts_extension_injection() {
 #[ignore = "requires Go 1.27+ and filippo.io/torchwood module; run with `cargo test -p tlog-crypto -- --ignored`"]
 fn rust_signed_hybrid_checkpoint_verifies_in_go_torchwood_v0_11_0() {
     let origin = "example.com/rust-to-go-pq";
-    let ed_key = Ed25519Key::from_seed(origin.as_bytes().to_vec(), [0x91; 32]).expect("ed key");
-    let pq_key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), [0x92; 32]).expect("pq key");
-    let wit_key = MlDsa44Key::from_seed(b"witness.example.com/rust-w1".to_vec(), [0x93; 32])
+    let ed_key = Ed25519Key::from_seed(origin.as_bytes().to_vec(), &[0x91; 32]).expect("ed key");
+    let pq_key = MlDsa44Key::from_seed(origin.as_bytes().to_vec(), &[0x92; 32]).expect("pq key");
+    let wit_key = MlDsa44Key::from_seed(b"witness.example.com/rust-w1".to_vec(), &[0x93; 32])
         .expect("witness key");
 
     let signer = HybridCheckpointSigner::from_signers(vec![
@@ -590,7 +590,7 @@ fn rust_signed_hybrid_checkpoint_verifies_in_go_torchwood_v0_11_0() {
     // Also verify a standalone 0x06 empty-tree (size 0) checkpoint signed by Rust in Go torchwood v0.11.0.
     let standalone_pq = HybridCheckpointSigner::new(
         None,
-        MlDsa44Key::from_seed(origin.as_bytes().to_vec(), [0x94; 32]).unwrap(),
+        MlDsa44Key::from_seed(origin.as_bytes().to_vec(), &[0x94; 32]).unwrap(),
     )
     .expect("standalone pq signer");
     let empty_root = Sha256Oracle.sha256(b"");
