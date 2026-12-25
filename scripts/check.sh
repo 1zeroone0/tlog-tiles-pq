@@ -131,6 +131,11 @@ if [[ "$MODE" == "all" || "$MODE" == "verus" ]]; then
     echo "ERROR: cargo-verus verify did not report positive verified count with 0 errors!" >&2
     exit 1
   fi
+  VERIFIED="$(grep -oE "[0-9]+ verified, 0 errors" "$VERUS_OUT")"
+  if ! grep -qF "**$VERIFIED**" VERIFICATION.md; then
+    echo "ERROR: VERIFICATION.md does not say: $VERIFIED" >&2
+    exit 1
+  fi
 
   echo "==> [5b/5] Exact-line non-vacuity sentinel check (MUST fail with exactly 1 error at NON_VACUITY_SENTINEL)"
   SENTINEL_LINE="$(grep -n '// NON_VACUITY_SENTINEL:' crates/tlog-core/src/lib.rs | head -n 1 | cut -d: -f1)"
