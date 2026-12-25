@@ -2,6 +2,7 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 /// Why a command stopped.
@@ -13,8 +14,11 @@ pub enum CliError {
     Failed(String),
 }
 
-/// Runs a tool: `run` gets the subcommand and the arguments after it.
-pub fn main(usage: &str, run: impl FnOnce(&str, &[String]) -> Result<(), CliError>) -> ExitCode {
+/// Runs a tool: `run` gets the subcommand and the arguments after it, and returns what to print.
+pub fn main(
+    usage: &str,
+    run: impl FnOnce(&str, &[String]) -> Result<String, CliError>,
+) -> ExitCode {
     let args: Result<Vec<String>, OsString> =
         env::args_os().skip(1).map(OsString::into_string).collect();
     let result = match args.as_deref() {
@@ -22,23 +26,33 @@ pub fn main(usage: &str, run: impl FnOnce(&str, &[String]) -> Result<(), CliErro
             "command-line arguments must be valid UTF-8".to_string(),
         )),
         Ok([]) => Err(CliError::Usage("missing subcommand".to_string())),
-        Ok(args) if args[0] == "help" || args.iter().any(|arg| arg == "-h" || arg == "--help") => {
-            println!("{usage}");
-            Ok(())
+        // Only the first two can ask for help. A later one may be the name of a file.
+        Ok(args)
+            if args[0] == "help"
+                || args
+                    .iter()
+                    .take(2)
+                    .any(|arg| arg == "-h" || arg == "--help") =>
+        {
+            Ok(format!("{usage}\n"))
         }
         Ok([command, rest @ ..]) => run(command, rest),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::Usage(msg)) => {
-            eprintln!("error: {msg}\n\n{usage}");
-            ExitCode::from(2)
-        }
-        Err(CliError::Failed(msg)) => {
-            eprintln!("error: {msg}");
-            ExitCode::FAILURE
-        }
-    }
+    let printed = result.and_then(|answer| {
+        let mut stdout = io::stdout();
+        stdout
+            .write_all(answer.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|e| CliError::Failed(format!("failed to print the answer: {e}")))
+    });
+    let (code, message) = match printed {
+        Ok(()) => return ExitCode::SUCCESS,
+        Err(CliError::Usage(msg)) => (2, format!("{msg}\n\n{usage}")),
+        Err(CliError::Failed(msg)) => (1, msg),
+    };
+    // If this cannot be printed either, the exit code still tells.
+    let _ = writeln!(io::stderr(), "error: {message}");
+    ExitCode::from(code)
 }
 
 /// The `--flag value` and `--flag=value` arguments of one subcommand.

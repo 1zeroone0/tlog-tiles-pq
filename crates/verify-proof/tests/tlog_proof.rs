@@ -455,6 +455,22 @@ fn a_reader_checks_files_from_the_command_line() {
         "commitment --policy missing --commitment plan",
         "failed to read 'missing'",
     );
+    // `for f in *` can meet a file with this name. That is no request for help, which exits with 0.
+    for name in ["-h", "--help"] {
+        let args = format!("commitment --policy policy --commitment {name}");
+        refused(&args, &format!("failed to read '{name}'"));
+    }
+}
+
+#[test]
+fn an_answer_that_cannot_be_printed_is_an_error() {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_verify-proof"))
+        .arg("--help")
+        .stdout(writer)
+        .status();
+    assert_eq!(status.expect("run verify-proof").code(), Some(1));
 }
 
 #[test]

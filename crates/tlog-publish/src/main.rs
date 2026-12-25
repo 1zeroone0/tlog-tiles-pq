@@ -69,7 +69,7 @@ fn write_new(path: &Path, temporary: &Builder, data: &[u8]) -> Result<(), CliErr
 /// A key file is 64 random bytes: the seeds of the Ed25519 key and of the ML-DSA-44 key.
 type Seeds = Zeroizing<[[u8; 32]; 2]>;
 
-fn cmd_new_key(args: &[String]) -> Result<(), CliError> {
+fn cmd_new_key(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--origin", "--key"])?;
     let (origin, path) = (flags.one("--origin")?, flags.one("--key")?);
 
@@ -78,18 +78,13 @@ fn cmd_new_key(args: &[String]) -> Result<(), CliError> {
     let key = LogKey::from_seeds(origin.as_bytes(), &seeds).map_err(failed)?;
     // Temporary files are private, and stay so when they get their name.
     write_new(Path::new(path), &Builder::new(), seeds.as_flattened())?;
-    print!("{}", key.policy_lines());
-    Ok(())
+    Ok(key.policy_lines())
 }
 
-fn cmd_public_key(args: &[String]) -> Result<(), CliError> {
+fn cmd_public_key(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--origin", "--key"])?;
     let (origin, path) = (flags.one("--origin")?, flags.one("--key")?);
-    print!(
-        "{}",
-        read_key(Path::new(path), origin.as_bytes())?.policy_lines()
-    );
-    Ok(())
+    Ok(read_key(Path::new(path), origin.as_bytes())?.policy_lines())
 }
 
 fn read_key(path: &Path, origin: &[u8]) -> Result<LogKey, CliError> {
@@ -107,7 +102,7 @@ fn read_key(path: &Path, origin: &[u8]) -> Result<LogKey, CliError> {
     LogKey::from_seeds(origin, &seeds).map_err(failed)
 }
 
-fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
+fn cmd_commitment(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--policy", "--key", "--log", "--commitment"])?;
     let document = Path::new(flags.one("--commitment")?);
     publish(&flags, document, |publisher, hash, now| {
@@ -115,7 +110,7 @@ fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
     })
 }
 
-fn cmd_result(args: &[String]) -> Result<(), CliError> {
+fn cmd_result(args: &[String]) -> Result<String, CliError> {
     let known = ["--policy", "--key", "--log", "--commitment", "--result"];
     let flags = Flags::parse(args, &known)?;
     let commitment = Path::new(flags.one("--commitment")?);
@@ -132,7 +127,7 @@ fn publish(
     flags: &Flags,
     document: &Path,
     add: impl FnOnce(&mut Publisher<HttpWitness>, Hash32, u64) -> Result<TlogProof, PublishError>,
-) -> Result<(), CliError> {
+) -> Result<String, CliError> {
     let (policy, key) = (flags.one("--policy")?, flags.one("--key")?);
     let log_dir = Path::new(flags.one("--log")?);
 
@@ -164,10 +159,9 @@ fn publish(
     #[cfg(unix)]
     public.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     write_new(&proof_path, &public, &proof.to_bytes())?;
-    println!(
-        "OK entry {} of the log. The proof is in '{}'",
+    Ok(format!(
+        "OK entry {} of the log. The proof is in '{}'\n",
         proof.index,
         proof_path.display()
-    );
-    Ok(())
+    ))
 }

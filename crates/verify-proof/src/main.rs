@@ -133,7 +133,7 @@ fn resolve_public_dir(log_dir: &str) -> Result<String, CliError> {
     )))
 }
 
-fn cmd_checkpoint(args: &[String]) -> Result<(), CliError> {
+fn cmd_checkpoint(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--origin", "--vkey", "--checkpoint"])?;
     let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
     let checkpoint = flags.one("--checkpoint")?;
@@ -147,14 +147,13 @@ fn cmd_checkpoint(args: &[String]) -> Result<(), CliError> {
         Some(ts) => ts.to_string(),
         None => "none".to_string(),
     };
-    println!(
-        "OK checkpoint origin={origin} tree_size={} root={root_hex} min_cosig_ts={min_ts}",
+    Ok(format!(
+        "OK checkpoint origin={origin} tree_size={} root={root_hex} min_cosig_ts={min_ts}\n",
         verified.tree_size()
-    );
-    Ok(())
+    ))
 }
 
-fn cmd_inclusion(args: &[String]) -> Result<(), CliError> {
+fn cmd_inclusion(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(
         args,
         &[
@@ -202,15 +201,14 @@ fn cmd_inclusion(args: &[String]) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::Failed(format!("inclusion proof verification failed: {e:?}")))?;
 
-    println!(
-        "OK inclusion index={index} tree_size={} proof_len={}",
+    Ok(format!(
+        "OK inclusion index={index} tree_size={} proof_len={}\n",
         verified.tree_size(),
         proof.len()
-    );
-    Ok(())
+    ))
 }
 
-fn cmd_consistency(args: &[String]) -> Result<(), CliError> {
+fn cmd_consistency(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--origin", "--vkey", "--old", "--new", "--tiles"])?;
     let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
     let (old, new, tiles) = (
@@ -258,14 +256,13 @@ fn cmd_consistency(args: &[String]) -> Result<(), CliError> {
     VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &new_cp, &proof)
         .map_err(|e| CliError::Failed(format!("witness rejected new checkpoint: {e:?}")))?;
 
-    println!(
-        "OK consistency old_size={old_size} new_size={new_size} proof_len={}",
+    Ok(format!(
+        "OK consistency old_size={old_size} new_size={new_size} proof_len={}\n",
         proof.len()
-    );
-    Ok(())
+    ))
 }
 
-fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
+fn cmd_audit_dir(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--origin", "--vkey", "--log-dir"])?;
     let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
     let log_dir = flags.one("--log-dir")?;
@@ -284,14 +281,13 @@ fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::Failed(format!("audit-dir failed: {e}")))?;
 
-    println!(
-        "OK audit-dir tree_size={} entries_checked={} hash_tiles_checked={} entry_bundles_checked={}",
+    Ok(format!(
+        "OK audit-dir tree_size={} entries_checked={} hash_tiles_checked={} entry_bundles_checked={}\n",
         summary.tree_size,
         summary.tree_size,
         summary.hash_tiles_checked,
         summary.entry_bundles_checked
-    );
-    Ok(())
+    ))
 }
 
 fn load_document(path: &str) -> Result<(Hash32, TlogProof), CliError> {
@@ -302,7 +298,7 @@ fn load_document(path: &str) -> Result<(Hash32, TlogProof), CliError> {
     ))
 }
 
-fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
+fn cmd_commitment(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--policy", "--commitment"])?;
     let (policy, commitment) = (flags.one("--policy")?, flags.one("--commitment")?);
 
@@ -311,14 +307,13 @@ fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
     let logged = proof
         .verify(&policy, &commitment_entry(hash))
         .map_err(|e| CliError::Failed(format!("commitment '{commitment}': {e}")))?;
-    println!(
-        "OK commitment index={} tree_size={} witnessed_at={}",
+    Ok(format!(
+        "OK commitment index={} tree_size={} witnessed_at={}\n",
         logged.index, logged.tree_size, logged.witnessed_at
-    );
-    Ok(())
+    ))
 }
 
-fn cmd_result(args: &[String]) -> Result<(), CliError> {
+fn cmd_result(args: &[String]) -> Result<String, CliError> {
     let flags = Flags::parse(args, &["--policy", "--commitment", "--result"])?;
     let policy = flags.one("--policy")?;
     let (commitment, result) = (flags.one("--commitment")?, flags.one("--result")?);
@@ -336,9 +331,8 @@ fn cmd_result(args: &[String]) -> Result<(), CliError> {
         (result_hash, &result_proof),
     )
     .map_err(|e| CliError::Failed(format!("result '{result}': {e}")))?;
-    println!(
-        "OK result index={} tree_size={} witnessed_at={} commitment_index={} commitment_witnessed_at={}",
+    Ok(format!(
+        "OK result index={} tree_size={} witnessed_at={} commitment_index={} commitment_witnessed_at={}\n",
         after.index, after.tree_size, after.witnessed_at, before.index, before.witnessed_at
-    );
-    Ok(())
+    ))
 }
