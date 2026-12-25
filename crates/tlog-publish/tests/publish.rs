@@ -235,6 +235,28 @@ fn an_old_copy_of_the_log_is_refused_and_left_alone() {
 }
 
 #[test]
+fn a_clock_that_runs_ahead_adds_nothing_to_the_log() {
+    let dir = temp_dir();
+    let mut witness = new_witness(7);
+    witness.clock = || 10_000;
+    let policy = policy(&[&witness]);
+    let log = dir.path().join("log");
+    let mut publish = |document, now| {
+        Publisher::open(&log, log_key(), policy.clone(), vec![&mut witness], now)
+            .and_then(|mut log| log.commitment(hash(document), now))
+            .map(|proof| proof.index)
+    };
+    assert_eq!(publish("a", 10_000), Ok(0));
+    let ahead = 60 * 60 + 1;
+    assert_eq!(
+        publish("b", 10_000 + ahead),
+        Err(PublishError::FastClock { ahead })
+    );
+    // Had it been added, the log would refuse this earlier time.
+    assert_eq!(publish("b", 10_000), Ok(1));
+}
+
+#[test]
 fn a_rewritten_log_is_refused_by_the_witness() {
     let (dir, forged) = (temp_dir(), temp_dir());
     let mut witness = new_witness(7);

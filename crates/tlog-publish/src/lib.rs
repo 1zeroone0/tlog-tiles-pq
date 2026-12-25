@@ -89,17 +89,19 @@ impl CheckpointSigner for LogKey {
     }
 }
 
-/// Why nothing was published.
+/// Why there is no proof. The entry may be in the log all the same: see [`Publisher::publish`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishError {
     /// The policy names other log keys than the secret ones.
     WrongKey,
-    /// A witness has signed for more entries than this copy of the log has.
+    /// A witness says that it signed for more entries than this copy of the log has.
     OldCopy {
         witness: String,
         seen: u64,
         here: u64,
     },
+    /// This computer's clock is this many seconds ahead of the clocks of all witnesses.
+    FastClock { ahead: u64 },
     Witness {
         witness: String,
         error: WitnessError,
@@ -121,7 +123,11 @@ impl fmt::Display for PublishError {
                 here,
             } => write!(
                 f,
-                "this is an old copy of the log: it has {here} of the {seen} entries that {witness} signed for"
+                "the witness {witness} says that it signed for {seen} entries, but this copy of the log has {here}"
+            ),
+            Self::FastClock { ahead } => write!(
+                f,
+                "this computer's clock is {ahead} seconds ahead of the witnesses"
             ),
             Self::Witness { witness, error } => write!(f, "the witness {witness} {error}"),
             Self::Store(e) => write!(f, "{e}"),
@@ -144,6 +150,12 @@ impl From<VerifyError> for PublishError {
     }
 }
 
+/// How far this computer's clock may be ahead of the witnesses, in seconds.
+///
+/// The store never signs an earlier time than its last. So once a clock that ran ahead is set right,
+/// the log takes no entries for as long as it was ahead.
+const MAX_CLOCK_LEAD: u64 = 60 * 60;
+
 type Store = LogStore<RealFs, Sha256Oracle, RealSignatureOracle, LogKey>;
 
 /// A log, and the witnesses that sign for it.
@@ -158,7 +170,11 @@ impl<W: Witness> Publisher<W> {
     ///
     /// Asking them first protects against an old copy of the log, say from a backup. It looks fine by
     /// itself, but adding to it would sign a second version of entries that the lost part had. A
-    /// witness remembers the newer log, so this fails before anything is added.
+    /// witness that signed for the lost part remembers it, so this fails before anything is added. If
+    /// none did, nobody can tell, but no reader has accepted that part either.
+    ///
+    /// Their clocks also show whether `now` is far too late. A log that is new, or that has an append
+    /// to finish, is signed before they are asked, so a wrong clock can still get into that signature.
     pub fn open(
         dir: &Path,
         key: LogKey,
@@ -191,7 +207,11 @@ impl<W: Witness> Publisher<W> {
             witnesses,
         };
         let checkpoint = publisher.witnessed_checkpoint(publisher.store.tree_size())?;
-        publisher.policy.verify_checkpoint(&checkpoint)?;
+        let (_, witnessed_at) = publisher.policy.verify_checkpoint(&checkpoint)?;
+        let ahead = now.saturating_sub(witnessed_at);
+        if ahead > MAX_CLOCK_LEAD {
+            return Err(PublishError::FastClock { ahead });
+        }
         Ok(publisher)
     }
 
