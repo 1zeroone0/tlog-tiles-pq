@@ -36,8 +36,8 @@ jobs:
       - name: Run contract pins, escape-hatch scan, fmt, clippy, and stock workspace tests
         run: ./scripts/check.sh --stock-only
 
-      - name: Run live Rust -> Go filippo.io/torchwood v0.11.0 interop test
-        run: cargo test -p tlog-crypto -- --ignored
+      - name: Run live interop tests with Go filippo.io/torchwood v0.11.0 and its witness
+        run: cargo test -p tlog-crypto -p tlog-publish -- --ignored
 
   advisories:
     name: RustSec advisories

@@ -355,6 +355,31 @@ type VerifyReport struct {
 	Signatures  []VerifiedSigReport `json:"signatures"`
 }
 
+// runVerifyProof checks a c2sp.org/tlog-proof@v1 file for the log entry on stdin, with the keys in a
+// c2sp.org/tlog-policy file.
+func runVerifyProof(proofPath, policyPath string) error {
+	entry, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return fmt.Errorf("reading entry: %w", err)
+	}
+	policyBytes, err := os.ReadFile(policyPath)
+	if err != nil {
+		return err
+	}
+	policy, err := torchwood.ParsePolicy(policyBytes)
+	if err != nil {
+		return fmt.Errorf("torchwood.ParsePolicy failed: %w", err)
+	}
+	proof, err := os.ReadFile(proofPath)
+	if err != nil {
+		return err
+	}
+	if err := torchwood.VerifyProof(policy, tlog.RecordHash(entry), proof); err != nil {
+		return fmt.Errorf("torchwood.VerifyProof failed: %w", err)
+	}
+	return nil
+}
+
 func runVerifyNote(notePath, origin string, vkeys []string) error {
 	if origin == "" {
 		return errors.New("--origin is required with --verify-note")
@@ -431,17 +456,23 @@ func main() {
 		notePath   string
 		origin     string
 		vkeys      multiStringFlag
+		proofPath  string
+		policyPath string
 	)
 	flag.BoolVar(&verifyMode, "verify-note", false, "verify a signed checkpoint note using torchwood v0.11.0")
 	flag.StringVar(&outPath, "out", "", "output JSON path when generating golden vectors (default stdout)")
 	flag.StringVar(&notePath, "note", "-", "path to signed checkpoint note for --verify-note (default stdin)")
 	flag.StringVar(&origin, "origin", "", "expected log origin for --verify-note")
 	flag.Var(&vkeys, "vkey", "required verifier key string for --verify-note (repeatable)")
+	flag.StringVar(&proofPath, "verify-proof", "", "path to a tlog-proof file to verify for the log entry on stdin")
+	flag.StringVar(&policyPath, "policy", "", "path to the policy file for --verify-proof")
 	flag.Parse()
 
 	var err error
 	if verifyMode {
 		err = runVerifyNote(notePath, origin, vkeys)
+	} else if proofPath != "" {
+		err = runVerifyProof(proofPath, policyPath)
 	} else {
 		err = runGenerate(outPath)
 	}
