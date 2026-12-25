@@ -251,12 +251,13 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         let staging_dir = join_path(&root_dir, "staging");
         let public_dir = join_path(&root_dir, "public");
 
-        // 3. Clean any leftover temp files from staging/ (never served publicly).
-        let leftover = fs.list_dir(&staging_dir)?;
+        // 3. Remove what a dead process left in staging/. Anything else there is not ours to delete:
+        //    `root_dir` may be a folder that is no log.
+        let mut leftover = fs.list_dir(&staging_dir)?;
+        leftover.retain(|name| is_staged(name));
         if !leftover.is_empty() {
             for name in leftover {
-                let stale_path = join_path(&staging_dir, &name);
-                fs.remove_file(&stale_path)?;
+                fs.remove_file(&join_path(&staging_dir, &name))?;
             }
             fs.sync_dir(&staging_dir)?;
         }
@@ -712,7 +713,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             )));
         }
 
-        let staging_cp = join_path(&self.staging_dir, "checkpoint.tmp");
+        let staging_cp = join_path(&self.staging_dir, STAGED_CHECKPOINT);
         let public_cp = join_path(&self.public_dir, "checkpoint");
         self.fs.write_file_and_sync(&staging_cp, &cp_bytes)?;
         self.fs.rename(&staging_cp, &public_cp)?;
@@ -946,6 +947,17 @@ pub(crate) fn hash_node<H: HashOracle>(hasher: &H, left: &Hash32, right: &Hash32
     buf[1..1 + HASH_LEN].copy_from_slice(&left.0);
     buf[1 + HASH_LEN..].copy_from_slice(&right.0);
     hasher.sha256(&buf)
+}
+
+const STAGED_CHECKPOINT: &str = "checkpoint.tmp";
+
+/// Whether a file in `staging/` has a name that this store gives to its own: `checkpoint.tmp`, or
+/// `obj-<number>.tmp`.
+fn is_staged(name: &str) -> bool {
+    let object = name
+        .strip_prefix("obj-")
+        .and_then(|n| n.strip_suffix(".tmp"));
+    name == STAGED_CHECKPOINT || object.is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
 /// Largest power of two strictly less than `n` (`n >= 2`), overflow-free across all `u64`.

@@ -605,7 +605,7 @@ mod tests {
         .expect("utf8");
         fs.put_file(&join_path("/log/public", &b0_rel), b0_raw);
         fs.put_file(&join_path("/log/public", &b1_rel), b1_raw);
-        fs.put_file("/log/staging/orphan.tmp", b"uncommitted".to_vec());
+        fs.put_file("/log/staging/obj-9.tmp", b"uncommitted".to_vec());
 
         // Reopen: must roll forward to 266, regenerate missing hash tiles, sign checkpoint, clean staging.
         let signer2 = MockSigner::new();
@@ -839,6 +839,25 @@ mod tests {
         }
         assert_eq!(signer.call_count(), 0, "must not sign");
         assert_eq!(fs.state.borrow().files, files_before, "must not write");
+    }
+
+    #[test]
+    fn opening_removes_only_files_that_the_store_made() {
+        let fs = MemFs::new();
+        let ours = ["checkpoint.tmp", "obj-1.tmp", "obj-42.tmp"];
+        let others = [
+            "draft.html",
+            "my-checkpoint.tmp",
+            "obj-.tmp",
+            "obj-1.tmp.bak",
+        ];
+        let path = |name: &&str| format!("/log/staging/{name}");
+        for name in ours.iter().chain(&others) {
+            fs.put_file(&path(name), b"text".to_vec());
+        }
+        open_log(&fs, &MockSigner::new()).expect("open");
+        assert!(ours.iter().all(|name| fs.get_file(&path(name)).is_none()));
+        assert!(others.iter().all(|name| fs.get_file(&path(name)).is_some()));
     }
 
     #[test]

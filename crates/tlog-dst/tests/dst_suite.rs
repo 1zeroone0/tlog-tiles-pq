@@ -1730,12 +1730,12 @@ fn fault_class_9_enospc_and_eio_on_every_operation() {
     // RemoveFile EIO during staging cleanup in `open`:
     {
         let mut disk = SimDisk::from_snapshot(&snap);
-        disk.write_file_and_sync("/log/staging/orphan.tmp", b"junk")
+        disk.write_file_and_sync("/log/staging/obj-9.tmp", b"junk")
             .expect("seed orphan");
         disk.sync_dir("/log/staging").expect("sync staging");
         disk.inject_fault(FaultRule {
             op: Some(SyscallOp::RemoveFile),
-            path_contains: Some("orphan.tmp".to_string()),
+            path_contains: Some("obj-9.tmp".to_string()),
             skip_matches: 0,
             fault: InjectedFault::Enospc,
         });
