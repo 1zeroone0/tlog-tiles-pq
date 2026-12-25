@@ -330,10 +330,15 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         Ok(store)
     }
 
-    /// Append a non-empty batch of entries using the strict 6-step roll-forward commit protocol.
+    /// Appends entries, signs the larger tree, and returns once all of it is durable.
     ///
-    /// On ANY error in Steps 1–5, the store permanently sets `poisoned = true` and returns `Err`
-    /// without mutating in-memory `tree_size`, `frontier`, or `root_hash`.
+    /// A batch is not a transaction. If this fails, look at [`is_poisoned`](Self::is_poisoned):
+    ///
+    /// - `false`: the input was refused before anything was written. The store still works.
+    /// - `true`: the outcome is unknown, and this store refuses all further work. Reopening the log
+    ///   commits whatever reached the disk: all of the batch, none of it, or its first part, up to a
+    ///   multiple of 256 entries in the log. Compare [`tree_size`](Self::tree_size) after reopening
+    ///   with its value before the call, and append only the entries that are missing.
     pub fn append_batch<E: AsRef<[u8]>>(
         &mut self,
         entries: &[E],
@@ -428,7 +433,8 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         &self.staging_dir
     }
 
-    /// Returns `true` if the store has permanently fail-stopped after an I/O or fork error.
+    /// `true` once an append has failed after it began to write, or after a `fork`. It never goes back
+    /// to `false`: the disk may be ahead of this store, so only reopening is safe.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }

@@ -670,6 +670,40 @@ mod tests {
         );
     }
 
+    /// Follows the instructions in the docs of `append_batch` after a failure at every write.
+    #[test]
+    fn appending_what_is_missing_after_a_failure_gives_the_same_log() {
+        let earlier: Vec<String> = (0..255).map(|i| format!("entry {i}")).collect();
+        let batch = ["last of its bundle", "first of the next"];
+        let signer = MockSigner::new();
+        let mut uninterrupted = open_log(&MemFs::new(), &signer).expect("open");
+        uninterrupted.append_batch(&earlier, 1).expect("append");
+        uninterrupted.append_batch(&batch, 1).expect("append");
+
+        let mut kept_counts = BTreeSet::new();
+        for writes_before_failure in 0.. {
+            let fs = MemFs::new();
+            let mut store = open_log(&fs, &signer).expect("open");
+            store.append_batch(&earlier, 1).expect("append");
+            fs.fail_write_after(writes_before_failure);
+            if store.append_batch(&batch, 1).is_ok() {
+                break;
+            }
+            assert!(store.is_poisoned());
+            drop(store);
+
+            fs.state.borrow_mut().fail_write_after = None;
+            let mut store = open_log(&fs, &signer).expect("reopen");
+            let kept = store.tree_size() as usize - earlier.len();
+            kept_counts.insert(kept);
+            if kept < batch.len() {
+                store.append_batch(&batch[kept..], 1).expect("append");
+            }
+            assert_eq!(store.root_hash(), uninterrupted.root_hash());
+        }
+        assert_eq!(kept_counts, BTreeSet::from([0, 1, 2]));
+    }
+
     #[test]
     fn fork_guard_and_input_validation() {
         let fs = MemFs::new();
@@ -693,13 +727,16 @@ mod tests {
         );
         let huge = vec![0u8; MAX_ENTRY_BYTES + 1];
         assert!(matches!(
-            store.append_batch(&[huge], 1),
+            store.append_batch(&[b"fine".to_vec(), huge], 1),
             Err(StoreError::Append(_))
         ));
         assert!(
             !store.is_poisoned(),
             "input validation must not poison store"
         );
+        assert!(fs.state.borrow().files.is_empty(), "nothing was written");
+        let receipt = store.append_batch(&[b"first"], 1).expect("still works");
+        assert_eq!(receipt.start_index, 0);
 
         // Simulate fork(): PID changes.
         fs.set_pid(2000);
