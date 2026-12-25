@@ -91,6 +91,40 @@ pub fn build_consistency_proof_from_tiles<F: StoreFs, H: HashOracle>(
     Ok(proof)
 }
 
+/// Root of the log when it had `size` entries, read from the tiles of its `tree_size`-entry tree.
+pub fn root_from_tiles<F: StoreFs, H: HashOracle>(
+    fs: &F,
+    hasher: &H,
+    public_dir: &str,
+    tree_size: u64,
+    size: u64,
+) -> Result<Hash32, StoreError> {
+    if size == 0 {
+        return Ok(hasher.sha256(&[]));
+    }
+    TileReader::new(fs, hasher, public_dir, tree_size).subtree_hash(0, size)
+}
+
+/// Position of the first entry with this leaf hash. Reads level-0 tiles from the start of the log.
+pub fn find_leaf_in_tiles<F: StoreFs>(
+    fs: &F,
+    public_dir: &str,
+    tree_size: u64,
+    leaf_hash: Hash32,
+) -> Result<Option<u64>, StoreError> {
+    let mut start = 0;
+    while start < tree_size {
+        let width = (tree_size - start).min(TILE_WIDTH as u64);
+        let index = start / TILE_WIDTH as u64;
+        let tile = read_hash_tile(fs, public_dir, 0, index, u8::try_from(width).ok())?;
+        if let Some(offset) = tile.iter().position(|hash| *hash == leaf_hash) {
+            return Ok(Some(start + offset as u64));
+        }
+        start += width;
+    }
+    Ok(None)
+}
+
 /// Offline full-tree auditor for a published C2SP `tlog-tiles` directory (`public_dir`).
 ///
 /// Verifies:

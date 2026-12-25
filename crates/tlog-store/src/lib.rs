@@ -15,7 +15,7 @@ pub mod store;
 pub use fs::{read_at_most, FsError, RealDirLock, RealFs, StoreFs};
 pub use proofs::{
     audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
-    AuditSummary,
+    find_leaf_in_tiles, root_from_tiles, AuditSummary,
 };
 pub use store::{BatchReceipt, CheckpointSigner, LogStore, StoreError};
 
@@ -35,6 +35,7 @@ mod tests {
     use crate::fs::{join_path, parent_dir, trim_trailing_slashes, FsError, RealFs, StoreFs};
     use crate::proofs::{
         audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
+        find_leaf_in_tiles, root_from_tiles,
     };
     use crate::store::{CheckpointSigner, LogStore, StoreError};
 
@@ -504,7 +505,19 @@ mod tests {
                 &ToyHasher, old_size, 600, old_root, final_root, &proof,
             )
             .expect("verify consistency");
+            let root = root_from_tiles(&fs, &ToyHasher, store2.public_dir(), 600, old_size);
+            assert_eq!(root.expect("root of an earlier size"), old_root);
         }
+
+        // Every entry can be found again by its leaf hash.
+        let find = |entry: String| {
+            let leaf = VerifiedTlogCore::leaf_hash(&ToyHasher, entry.as_bytes()).expect("leaf");
+            find_leaf_in_tiles(&fs, store2.public_dir(), 600, leaf).expect("search")
+        };
+        for index in [0, 255, 256, 511, 512, 599] {
+            assert_eq!(find(format!("entry-{index}")), Some(index));
+        }
+        assert_eq!(find("entry-600".to_string()), None);
 
         // Offline full audit.
         let summary = audit_log_dir(
@@ -520,6 +533,14 @@ mod tests {
         assert_eq!(summary.root_hash, final_root);
         assert_eq!(summary.entry_bundles_checked, 3); // 000, 001, 002.p/88
         assert_eq!(summary.hash_tiles_checked, 4); // L0: 000, 001, 002.p/88; L1: 000.p/2
+    }
+
+    #[test]
+    fn an_entry_logged_twice_is_found_at_its_first_position() {
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["a", "b"], &["b"]]);
+        let leaf = VerifiedTlogCore::leaf_hash(&ToyHasher, b"b").expect("leaf");
+        let found = find_leaf_in_tiles(&fs, "/log/public", 3, leaf).expect("search");
+        assert_eq!(found, Some(1));
     }
 
     #[test]
