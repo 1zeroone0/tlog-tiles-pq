@@ -81,7 +81,7 @@ Research code, without an outside audit.
 
 ## Running Checks
 
-Runs on any machine with Rust:
+Runs on any machine with Rust 1.89:
 
 ```sh
 cargo run --example demo
