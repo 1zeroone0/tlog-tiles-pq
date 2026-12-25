@@ -2,47 +2,106 @@
 
 [![CI](https://github.com/1zeroone0/tlog-tiles-pq/actions/workflows/ci.yml/badge.svg)](https://github.com/1zeroone0/tlog-tiles-pq/actions/workflows/ci.yml)
 
-A C2SP [`tlog-tiles`](https://c2sp.org/tlog-tiles) transparency log in Rust with a **Verus-verified sans-IO core**, post-quantum [`0x06` ML-DSA-44](https://c2sp.org/tlog-cosignature) checkpoints, **simulation-tested** roll-forward storage (`cap-std` directory confinement), and an offline verifier CLI.
+Post-quantum transparency log with a proven verifier and crash-tested storage.
 
-- **Verified core ([`tlog-core`](crates/tlog-core)):** `270 verified, 0 errors` in Verus (0 `unsafe`, 0 `assume`/`admit`, verified in CI) across RFC 9162 Merkle proofs, C2SP codecs, and monotonic witness transitions where `VerifiedCheckpoint<H, S>` and `WitnessState<H, S>` bind both the oracle types `(H, S)` and exact `required_vkeys` policy. Checked against SHA-256-pinned `spec.rs`/`contract.rs` and an exact-1-error non-vacuity sentinel.
-- **Post-quantum wire interop ([`tlog-crypto`](crates/tlog-crypto)):** Trusted pure-Rust Ed25519 (`0x01`) + FIPS 204 ML-DSA-44 (`0x06` over binary `CosignedSubtree` `subtree/v1\n\0`) with byte-identical key IDs and bidirectional checkpoint interop tests against Go [`filippo.io/torchwood v0.11.0`](https://pkg.go.dev/filippo.io/torchwood).
-- **Crash-consistency simulation ([`tlog-store`](crates/tlog-store), [`tlog-dst`](crates/tlog-dst)):** Roll-forward storage backed by `cap-std::fs::Dir` (`openat2(RESOLVE_BENEATH)` on Linux, `O_NOFOLLOW` on macOS) and tested in simulation across 16 `SimDisk` fault classes, 218 exhaustive syscall-boundary crashes, 256 fast seeds, and 32 real ML-DSA-44 hybrid seeds.
-- **Runs on stock Rust:** `cargo test --workspace` runs offline with no Verus or Go required (`verus!` proof code erases cleanly).
+An append-only Merkle log holds a publisher to what it has said, without trusting it to keep the record. That takes a verifier that accepts no false proof, a log that never signs two histories, and a witness that remembers the last one signed.
 
-> **Real bug caught by `tlog-dst` before release (`seed=4`):** Writer 1 died via `SIGKILL` after renaming a new entry bundle into `public/` but before `sync_dir`. Writer 2 rolled forward from surviving kernel dcache and signed the checkpoint; a subsequent `PowerLoss` dropped the unsynced dcache entry, rolling the disk back behind the signed checkpoint. Fixed by rewriting/syncing uncommitted bundles and syncing the ancestor dir chain on roll-forward — see [`LOG.md`](LOG.md) and the deterministic regression test in [`dst_suite.rs`](crates/tlog-dst/tests/dst_suite.rs).
+`tlog-core` decides which proofs, signatures, and log updates to accept. It is pure Rust without I/O, proven in Verus against pinned specifications of RFC 9162 and [C2SP](https://c2sp.org). `tlog-store` keeps the log on disk and finishes interrupted appends. A simulated disk crashes it after each system call and checks that no acknowledged entry is lost and no signed tree is contradicted.
+
+Checkpoints carry Ed25519 and ML-DSA-44 signatures, and witnesses cosign them only if they extend the last one they saw. All formats are C2SP's, so Go's [`torchwood`](https://pkg.go.dev/filippo.io/torchwood) checks these proofs and its `litewitness` cosigns this log, both in the tests.
+
+## Reading a Proof
+
+A lab logs a prediction, then the result, then tries to look better. From `cargo run --example demo`:
+
+```text
+  Show "Model 7 scored 74%." with the old proof.
+    Refused: the document is not in the signed tree: RootMismatch.
+
+  Write a new log with the better result, and ask the witness to sign that.
+    Refused: the witness witness.example refused to sign: this tree does not contain the last one it signed (RootMismatchAtEqualSize).
+
+  Restore a backup from before the result, and go on from there.
+    Refused: the witness witness.example says that it signed for 2 entries, but this copy of the log has 1.
+
+  Log "Model 7 will score about 60%." now, and then the same result again.
+    Accepted. Only the whole log shows that it holds this result 2 times, and that a
+    prediction that failed came first.
+```
+
+The last attempt marks the limit. A proof orders two log entries; it does not show that the result was unknown before, or that the prediction was the only one. One log per question, with only its first entry accepted, rules out other predictions. [`flashprove.rs`](crates/tlog-publish/examples/flashprove.rs) does that for the model commitments that [FlashProve](https://github.com/anthropics/FlashProve) clients have to bring.
+
+## Publishing
+
+`tlog-publish` logs the SHA-256 of a document and collects the witnesses' signatures. `verify-proof` works offline from the documents, their proofs, and a policy file:
+
+```sh
+cargo install --locked --path crates/tlog-publish
+cargo install --locked --path crates/verify-proof
+
+tlog-publish new-key    --origin example.com/lab --key lab.key    # prints the log lines of lab.policy
+tlog-publish commitment --policy lab.policy --key lab.key --log lab-log --commitment plan.md
+tlog-publish result     --policy lab.policy --key lab.key --log lab-log --commitment plan.md --result result.md
+verify-proof result     --policy lab.policy --commitment plan.md --result result.md
+```
+
+The [policy file](https://c2sp.org/tlog-policy) names the keys of the log and of each witness that must sign:
+
+```text
+log example.com/lab+2e00fb47+AYLzn+q1…
+log example.com/lab+43e76b1b+BhzICxzO…
+witness w <key of the witness> https://witness.example/
+quorum w
+```
+
+Proofs are written next to the documents, as `plan.md.tlog-proof`. The first one is worth keeping: a later proof covers a larger tree and may no longer show the order.
 
 ## Crates
 
-| Crate | What it does |
+- **`tlog-core`:** Merkle proofs, C2SP formats, signature policy, and witness updates
+- **`tlog-crypto`:** SHA-256, Ed25519, and ML-DSA-44, which the proofs take as given
+- **`tlog-store`:** tiles and checkpoints on disk, crash recovery, and proofs built from tiles
+- **`tlog-dst`:** simulated disk and deterministic fault injection
+- **`tlog-publish`:** publisher, witness client, and command-line tool
+- **`verify-proof`:** offline verifier and command-line tool
+
+## Where to Look
+
+| Path | What to inspect |
 |---|---|
-| [`tlog-core`](crates/tlog-core) | Pure sans-IO Verus-verified Merkle verifier, frontier append, C2SP tile/bundle/note codecs, and policy-bound witness state machine. |
-| [`tlog-crypto`](crates/tlog-crypto) | Trusted SHA-256, Ed25519 (`ed25519-dalek` 3.0), pure-Rust ML-DSA-44 (`fips204 = "=0.5.2"`), hybrid signer, and Go `torchwood v0.11.0` interop tests. |
-| [`tlog-store`](crates/tlog-store) | `StoreFs` trait + `cap-std` confined `RealFs` (zero `unsafe`), 6-step roll-forward commit store (`staging/` outside `public/`), O(log n) recovery, and untrusted tile-based proof builder (self-checked by `tlog-core`). |
-| [`tlog-dst`](crates/tlog-dst) | Seeded `SimDisk` (separate volatile page cache vs. durable platter), 16 fault classes, exhaustive boundary crashes, real PQ + fast multi-seed runs (`TLOG_DST_SEEDS` / `TLOG_DST_PQ_SEEDS`), and `1..=600` differential proof checks. |
-| [`verify-proof`](crates/verify-proof) | Standalone offline CLI (`checkpoint`, `inclusion`, `consistency`, `audit-dir`) with no third-party CLI dependencies. |
+| `crates/tlog-core/src/contract.rs` | Specification of every proven function, pinned by SHA-256. |
+| `crates/tlog-core/src/frontier.rs` | Shortest complete proof: appending a leaf gives the root of the longer list. |
+| `crates/tlog-store/src/store.rs` | Write order that makes a crash safe, in `commit`. |
+| `crates/tlog-dst/tests/dst_suite.rs` | Crashes after each system call, 256 random histories, and four planted bugs that must be caught. |
+| `crates/tlog-publish/tests/cli.rs` | The real program, killed at 40 moments of a run and cosigned by `litewitness`. |
+| `VERIFICATION.md` | What is proven, tested, and trusted, and what none of it covers. |
+| `LOG.md` | Bugs found so far, and what found them. |
 
-## Quickstart
+Research code, without an outside audit.
 
-```bash
-# Run all offline tests on stock Rust (no Verus or Go needed)
+## Running Checks
+
+Runs on any machine with Rust:
+
+```sh
+cargo run --example demo
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Optional: live Rust -> Go filippo.io/torchwood v0.11.0 interop test (requires Go 1.27+)
-cargo test -p tlog-crypto -- --ignored
-
-# Verify an offline checkpoint or tile directory
-cargo run -p verify-proof -- checkpoint --origin <origin> --vkey <vkey> --checkpoint <file>
-cargo run -p verify-proof -- inclusion --origin <origin> --vkey <vkey> --checkpoint <file> --tiles <dir> --index <n> --entry <file>
-cargo run -p verify-proof -- consistency --origin <origin> --vkey <vkey> --old <cp1> --new <cp2> --tiles <dir>
-cargo run -p verify-proof -- audit-dir --origin <origin> --vkey <vkey> --log-dir <dir>
-
-# Full verification script (contract SHA-256 pins, escape-hatch scan, fmt, clippy, tests, Verus, sentinel)
-./scripts/check.sh
 ```
 
-## What Is Not Proven / Out of Scope (`v0.1.1`)
+Requires Go 1.27 and a network connection:
 
-- **Trusted (outside Verus):** SHA-256 / Ed25519 / ML-DSA-44 cryptography (`fips204` has ACVP coverage but no third-party audit), storage I/O and physical OS `F_FULLFSYNC`/`fsync` durability (power loss is simulated in `SimDisk`, not tested on physical power cuts), and local disk+key backup-restore rollback (requires external witnesses).
-- **Out of scope:** HTTP server, pruning, `0x04`/arbitrary-subtree cosignatures, and multi-writer witness quorum.
-- Full ledger in [`VERIFICATION.md`](VERIFICATION.md); failure and bug log in [`LOG.md`](LOG.md).
+```sh
+cargo test --workspace -- --ignored             # torchwood checks proofs, litewitness cosigns
+```
+
+Requires [Verus](https://github.com/verus-lang/verus) 0.2026.10.18:
+
+```sh
+scripts/check.sh                                # proofs, lints, and all tests that need only Rust
+```
+
+Requires Linux and a FlashProve checkout:
+
+```sh
+cargo run --example flashprove -- FlashProve    # its verifier, with commitments from the log
+```
