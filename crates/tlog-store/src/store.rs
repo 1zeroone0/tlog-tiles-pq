@@ -140,7 +140,9 @@ pub trait CheckpointSigner {
         timestamp_unix_s: u64,
     ) -> Result<Vec<u8>, StoreError>;
 
-    /// Policy verifier keys that every published checkpoint must satisfy via `verify_checkpoint_note`.
+    /// The log's own keys. Each must sign every checkpoint, with exactly the time it was given.
+    ///
+    /// A witness signs with its own clock, so its key does not belong here.
     fn required_vkeys(&self) -> &[VerifierKey];
 }
 
@@ -445,8 +447,8 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         &self.staging_dir
     }
 
-    /// `true` once an append has failed after it began to write, or after a `fork`. It never goes back
-    /// to `false`: the disk may be ahead of this store, so only reopening is safe.
+    /// `true` once an append has failed for any reason except refused input, or after a `fork`. It
+    /// never goes back to `false`: the disk may be ahead of this store, so only reopening is safe.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -456,9 +458,11 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         &self.checkpoint_bytes
     }
 
-    /// Timestamp of the newest checkpoint (0 if none). New checkpoints cannot be earlier.
+    /// Timestamp of the newest checkpoint on disk. New checkpoints cannot be earlier.
     ///
     /// Only ML-DSA cosignatures carry a time, so an Ed25519-only log starts again from 0 on reopen.
+    /// If the power fails while a checkpoint is being published, a reader may have seen it although
+    /// the disk lost it. Its entries are kept, but its time is forgotten.
     pub fn last_timestamp(&self) -> u64 {
         self.last_timestamp
     }
@@ -688,9 +692,13 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             &self.origin,
             self.signer.required_vkeys(),
         )?;
-        if verified.tree_size() != tree_size || verified.root_hash() != root_hash {
+        // Ed25519 signatures carry no time to compare.
+        let signed_time = verified.min_cosig_timestamp().unwrap_or(timestamp_unix_s);
+        if (verified.tree_size(), verified.root_hash(), signed_time)
+            != (tree_size, root_hash, timestamp_unix_s)
+        {
             return Err(StoreError::CheckpointMismatch(format!(
-                "signer returned tree_size={}, expected {tree_size}",
+                "asked for tree_size={tree_size} at time {timestamp_unix_s}, but the signer returned tree_size={} at time {signed_time}",
                 verified.tree_size()
             )));
         }

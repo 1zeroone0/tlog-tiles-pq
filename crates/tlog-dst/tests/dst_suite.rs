@@ -2392,6 +2392,54 @@ fn fault_class_15_sim_clock_zero_backwards_and_far_future() {
     );
 }
 
+/// A signer that ignores the time it is given.
+struct OwnClockSigner(FastMockSigner, u64);
+
+impl CheckpointSigner for OwnClockSigner {
+    fn sign_checkpoint(
+        &mut self,
+        origin: &[u8],
+        tree_size: u64,
+        root_hash: Hash32,
+        _timestamp_unix_s: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.0.sign_checkpoint(origin, tree_size, root_hash, self.1)
+    }
+
+    fn required_vkeys(&self) -> &[VerifierKey] {
+        self.0.required_vkeys()
+    }
+}
+
+#[test]
+fn a_checkpoint_with_another_time_than_asked_for_is_not_published() {
+    // Earlier would let signed times go back. Later would block the log until then.
+    for clock in [999, 1001] {
+        let disk = SimDisk::new(3018);
+        let open_with_clock = |clock| {
+            let signer = FastMockSigner::new_hybrid(ED_KEY_NAME, PQ_KEY_NAME, 3018);
+            LogStore::open(
+                disk.clone(),
+                Sha256Oracle,
+                FastMockVerifier,
+                OwnClockSigner(signer, clock),
+                ROOT_DIR,
+                ORIGIN.to_vec(),
+                1000,
+            )
+            .expect("open")
+        };
+        drop(open_with_clock(1000));
+        let published = disk.durable_files()["/log/public/checkpoint"].clone();
+
+        let err = open_with_clock(clock)
+            .append_batch(&[b"entry"], 1000)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::CheckpointMismatch(_)), "{err}");
+        assert_eq!(disk.durable_files()["/log/public/checkpoint"], published);
+    }
+}
+
 #[test]
 fn recovery_refuses_to_sign_with_an_earlier_clock() {
     let disk = SimDisk::new(3017);
