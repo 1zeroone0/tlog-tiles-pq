@@ -8,9 +8,9 @@ An append-only Merkle log holds a publisher to what it has said, without trustin
 
 `tlog-core` decides which proofs, signatures, and log updates to accept. It is pure Rust without I/O, proven in Verus against pinned specifications of RFC 9162 and [C2SP](https://c2sp.org). `tlog-store` keeps the log on disk and finishes interrupted appends. A simulated disk crashes it after each system call and checks that no acknowledged entry is lost and no signed tree is contradicted.
 
-Checkpoints carry Ed25519 and ML-DSA-44 signatures, and witnesses cosign them only if they extend the last one they saw. All formats are C2SP's, so Go's [`torchwood`](https://pkg.go.dev/filippo.io/torchwood) checks these proofs and its `litewitness` cosigns this log, both in the tests.
+Checkpoints carry Ed25519 and ML-DSA-44 signatures, and witnesses cosign them only if they extend the last one they saw. Tiles, checkpoints, cosignatures, policies, and proofs follow C2SP, so Go's [`torchwood`](https://pkg.go.dev/filippo.io/torchwood) checks these proofs and its `litewitness` cosigns this log, both in the tests.
 
-## Reading a Proof
+## What a Proof Shows
 
 A lab logs a prediction, then the result, then tries to look better. From `cargo run --example demo`:
 
@@ -45,7 +45,7 @@ tlog-publish result     --policy lab.policy --key lab.key --log lab-log --commit
 verify-proof result     --policy lab.policy --commitment plan.md --result result.md
 ```
 
-The [policy file](https://c2sp.org/tlog-policy) names the keys of the log and of each witness that must sign:
+The [policy file](https://c2sp.org/tlog-policy) names the keys of the log and of each witness that must sign. At least one witness is required, and [`litewitness`](https://pkg.go.dev/filippo.io/torchwood/cmd/litewitness) is one to run:
 
 ```text
 log example.com/lab+2e00fb47+AYLzn+q1…
@@ -103,5 +103,6 @@ scripts/check.sh                                # proofs, lints, and all tests t
 Requires Linux and a FlashProve checkout:
 
 ```sh
+FlashProve/build.sh fetch                       # its pinned compiler
 cargo run --example flashprove -- FlashProve    # its verifier, with commitments from the log
 ```
