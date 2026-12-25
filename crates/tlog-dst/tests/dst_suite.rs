@@ -1,20 +1,22 @@
 //! Comprehensive Deterministic Simulation Testing (`tlog-dst`) integration suite.
 //!
 //! Covers:
-//! 1. Exhaustive syscall-boundary crash enumeration (`PowerLoss` + `ProcessKill`) at:
+//! 1. Exhaustive crashes: one append is stopped after every syscall it makes, by a process kill and by
+//!    a power loss that keeps each possible subset of the unsynced directory entries, at:
 //!    - `0 -> 1` (real `HybridCheckpointSigner`: Ed25519 + ML-DSA-44 `0x06`)
 //!    - `255 -> 256` (real `HybridCheckpointSigner`: full tile + L1 partial transition)
 //!    - `256 -> 257` (real `HybridCheckpointSigner`: new L0 partial tile transition)
+//!    - `255 -> 257` (real `HybridCheckpointSigner`: a batch across two bundles, which can half commit)
 //!    - `65535 -> 65536` (level-2 partial tile transition with fast deterministic signer)
 //! 2. 4 Planted-Bug Foils (verified killed by `SimDisk` + concurrent reader + signer-history oracle).
 //! 3. Explicit tests for all 16 `SimDisk` fault classes.
-//! 4. 256-seed randomized DST suite exercising all fault classes, nested recovery crashes (`>= 2` deep),
-//!    live concurrent-reader checks, bitrot, `EIO` poisoning, clock edge cases, signer-history oracle,
-//!    and byte-identical replay determinism.
+//! 4. 256-seed randomized DST suite exercising all fault classes, crashes at any syscall of an append
+//!    and of the recovery after it (`>= 2` deep), live concurrent-reader checks, bitrot, `EIO`
+//!    poisoning, clock edge cases, signer-history oracle, and byte-identical replay determinism.
 //! 5. Differential tile-proof verification against an independent raw-leaf RFC 9162 prover across `1..=600`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use tlog_core::contract::{
@@ -25,7 +27,8 @@ use tlog_core::spec::{Hash32, SignatureType, TilePath, VerifierKey, MAX_NOTE_BYT
 use tlog_core::VerifiedTlogCore;
 use tlog_crypto::{RealSignatureOracle, Sha256Oracle};
 use tlog_dst::sim_disk::{
-    CrashMode, FaultRule, InjectedFault, LyingFsyncMode, SimDisk, SyscallOp, UnsyncedDataLossMode,
+    CrashMode, FaultRule, InjectedFault, LyingFsyncMode, SimDisk, SyscallEvent, SyscallOp,
+    UnsyncedDataLossMode,
 };
 use tlog_dst::{
     assert_signer_history_oracle, check_concurrent_reader_public, check_signer_history_oracle,
@@ -49,6 +52,28 @@ fn make_entry(idx: u64) -> Vec<u8> {
 
 fn make_entries(start: u64, count: usize) -> Vec<Vec<u8>> {
     (start..start + count as u64).map(make_entry).collect()
+}
+
+/// Every way the machine can stop right after `event`: the process dies, or the power fails and any
+/// subset of the unsynced directory entries reaches the disk. The file data loss mode rotates.
+fn all_crash_modes(event: &SyscallEvent) -> Vec<CrashMode> {
+    assert!(event.unsynced_names <= 6, "too many subsets: {event:?}");
+    let mut modes = vec![CrashMode::ProcessKill];
+    for survivors in 0..1u64 << event.unsynced_names {
+        let data = UnsyncedDataLossMode::ALL[(event.index + survivors as usize) % 5];
+        modes.push(CrashMode::PowerLossKeepingNames { data, survivors });
+    }
+    modes
+}
+
+fn random_crash_mode(rng: &mut SeededRng) -> CrashMode {
+    if rng.gen_ratio(1, 3) {
+        return CrashMode::ProcessKill;
+    }
+    CrashMode::PowerLossKeepingNames {
+        data: UnsyncedDataLossMode::ALL[rng.next_usize(5)],
+        survivors: rng.next_u64(),
+    }
 }
 
 type CachedVerifiedCheckpoint = Rc<RefCell<Option<(Vec<u8>, u64)>>>;
@@ -124,12 +149,13 @@ fn attach_live_concurrent_reader<H, V>(
     });
 }
 
-/// Exhaustively enumerates every mutating syscall boundary of appending `new_entries` onto a
-/// pre-built tree of size `pre_size`, crashing under BOTH `PowerLoss` (cycling all 5 unsynced
-/// data loss modes) and `ProcessKill`, then recovering with `LogStore::open` and verifying all
-/// invariants.
+/// Crashes one append after every single syscall it makes, in every way [`all_crash_modes`] lists,
+/// then recovers with `LogStore::open` and verifies all invariants.
 ///
-/// Returns the total number of `(syscall_boundary x crash_mode)` crash points enumerated.
+/// A batch is not a transaction. Its bundles become durable one at a time, so recovery may keep any
+/// prefix that ends at a bundle boundary. Each such size, and no other, must turn up.
+///
+/// Returns the number of crash points tried.
 fn run_exhaustive_boundary_real_hybrid(pre_size: u64, batch_len: usize, seed: u64) -> usize {
     let base_disk = SimDisk::new(seed);
     let base_history = SignerHistory::new();
@@ -212,11 +238,16 @@ fn run_exhaustive_boundary_real_hybrid(pre_size: u64, batch_len: usize, seed: u6
         "concurrent reader must observe every mutating syscall"
     );
 
-    // 2. Enumerate EVERY syscall boundary under BOTH PowerLoss (cycling all 5 modes) & ProcessKill!
+    // 2. Crash after every syscall, in every way.
+    let end_size = pre_size + batch_len as u64;
+    let mut possible_sizes: BTreeSet<u64> = (pre_size..end_size)
+        .filter(|size| size.is_multiple_of(TILE_WIDTH as u64))
+        .collect();
+    possible_sizes.extend([pre_size, end_size]);
+    let mut recovered_sizes = BTreeSet::new();
     let mut crash_points = 0usize;
     for (k, ev) in trace.iter().enumerate() {
-        let loss_mode = UnsyncedDataLossMode::ALL[k % UnsyncedDataLossMode::ALL.len()];
-        for mode in [CrashMode::PowerLoss(loss_mode), CrashMode::ProcessKill] {
+        for mode in all_crash_modes(ev) {
             let disk = SimDisk::from_snapshot(&snap);
             let history = base_history.fork_independent();
 
@@ -294,10 +325,10 @@ fn run_exhaustive_boundary_real_hybrid(pre_size: u64, batch_len: usize, seed: u6
             disk.clear_observer();
 
             assert!(
-                recovered_size == pre_size || recovered_size == pre_size + batch_len as u64,
-                "unexpected recovered_size={recovered_size} at k={k} (expected {pre_size} or {})",
-                pre_size + batch_len as u64
+                possible_sizes.contains(&recovered_size),
+                "recovered_size={recovered_size} at k={k}, mode={mode:?}; expected one of {possible_sizes:?}"
             );
+            recovered_sizes.insert(recovered_size);
 
             // Full offline audit (if non-empty) + full signer-history non-equivocation oracle!
             if recovered_size > 0 {
@@ -342,7 +373,15 @@ fn run_exhaustive_boundary_real_hybrid(pre_size: u64, batch_len: usize, seed: u6
             crash_points += 1;
         }
     }
+    assert_eq!(recovered_sizes, possible_sizes);
     crash_points
+}
+
+#[test]
+fn exhaustive_crash_255_to_257_real_hybrid() {
+    // Two entries in two bundles: the only outcome a one-entry batch cannot show is half a batch.
+    let points = run_exhaustive_boundary_real_hybrid(255, 2, 1004);
+    eprintln!("[DST] exhaustive 255->257 crash points: {points}");
 }
 
 #[test]
@@ -471,15 +510,14 @@ fn exhaustive_crash_65535_to_65536_fast_signer() {
     assert_eq!(full_summary.entry_bundles_checked, 256);
     assert_eq!(full_summary.hash_tiles_checked, 256 + 1 + 1); // 256 L0 + 1 L1 + 1 L2.p/1
 
-    // Exhaustively crash at EVERY syscall boundary under BOTH PowerLoss and ProcessKill!
+    // Crash after every syscall, in every way.
     let lh_0 = VerifiedTlogCore::leaf_hash(&FastHasher, &pre_entries[0]).expect("lh0");
     let lh_65534 = VerifiedTlogCore::leaf_hash(&FastHasher, &pre_entries[65_534]).expect("lh65534");
     let lh_65535 = VerifiedTlogCore::leaf_hash(&FastHasher, &entry_65535).expect("lh65535");
 
     let mut crash_points = 0usize;
     for (k, ev) in trace.iter().enumerate() {
-        let loss_mode = UnsyncedDataLossMode::ALL[k % UnsyncedDataLossMode::ALL.len()];
-        for mode in [CrashMode::PowerLoss(loss_mode), CrashMode::ProcessKill] {
+        for mode in all_crash_modes(ev) {
             let disk = SimDisk::from_snapshot(&snap);
             let history = base_history.fork_independent();
 
@@ -2458,6 +2496,17 @@ struct SeedRunOutcome {
     history: Vec<tlog_dst::SignedRecord>,
     durable_files: BTreeMap<String, Vec<u8>>,
     trace_digest: Vec<u64>,
+    crashes: CrashCounts,
+}
+
+/// How many simulated crashes hit an append or a recovery, and how many of those came after it had
+/// signed: while publishing the checkpoint or cleaning up.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CrashCounts {
+    during_append: usize,
+    during_append_after_signing: usize,
+    during_recovery: usize,
+    during_recovery_after_signing: usize,
 }
 
 fn run_randomized_dst_seed_with<S, V>(seed: u64, base_signer: S, verifier: V) -> SeedRunOutcome
@@ -2470,6 +2519,19 @@ where
     let disk = SimDisk::new(seed);
     let history = SignerHistory::new();
     let vkeys = base_signer.required_vkeys().to_vec();
+    let mut crashes = CrashCounts::default();
+    let open_store = |disk: &SimDisk, history: &SignerHistory, timestamp: u64| {
+        LogStore::open(
+            disk.clone(),
+            Sha256Oracle,
+            verifier,
+            RecordingSigner::new(base_signer.clone(), history.clone()),
+            ROOT_DIR,
+            ORIGIN.to_vec(),
+            timestamp,
+        )
+        .expect("an honest log must open")
+    };
 
     let mut store = LogStore::open(
         disk.clone(),
@@ -2490,7 +2552,7 @@ where
     let total_ops = 10 + rng.next_usize(6); // 10..=15 operations per seed
     for step in 0..total_ops {
         // Choose batch size: mostly small (1..=6), occasionally larger to cross 256-entry tile boundary!
-        let batch_len = if step == 2 && seed.is_multiple_of(16) {
+        let batch_len = if (step == 2 || step == 5) && seed.is_multiple_of(4) {
             257 // force full tile + L1 partial transition in 1/16 of seeds!
         } else if rng.gen_ratio(1, 6) {
             16 + rng.next_usize(32)
@@ -2595,30 +2657,26 @@ where
                 trace_digest.push(receipt.end_size ^ 0x1000);
             }
             4..=6 => {
-                // Syscall-boundary crash during append_batch + 0..=2 nested recovery crashes!
-                let crash_op = rng.next_usize(14);
-                let mode = if rng.gen_ratio(2, 3) {
-                    let lm =
-                        UnsyncedDataLossMode::ALL[rng.next_usize(UnsyncedDataLossMode::ALL.len())];
-                    CrashMode::PowerLoss(lm)
-                } else {
-                    CrashMode::ProcessKill
+                // Crash after any one of the syscalls this append makes, then crash recovery too.
+                let syscalls = {
+                    let copy = SimDisk::from_snapshot(&disk.snapshot());
+                    let mut dry_run = open_store(&copy, &SignerHistory::new(), clock.now());
+                    copy.set_record_syscalls(true);
+                    dry_run.append_batch(&batch, clock.now()).expect("dry run");
+                    copy.mutating_op_count()
                 };
-                disk.arm_crash_after_op(crash_op, mode);
-                let res = store.append_batch(&batch, clock.now());
-                if disk.did_crash() {
-                    for (i, e) in batch.into_iter().enumerate() {
-                        pending_unacked.push((start_idx + i as u64, e));
-                    }
-                    need_reopen = true;
-                    trace_digest.push((crash_op as u64) ^ 0x2000);
-                } else {
-                    // Operation had fewer syscalls than `crash_op` and finished cleanly!
-                    disk.clear_crash_trigger();
-                    let receipt = res.expect("no crash => clean receipt");
-                    committed_entries.extend(batch);
-                    trace_digest.push(receipt.end_size ^ 0x2500);
+                let crash_op = rng.next_usize(syscalls);
+                let signed_before = history.len();
+                disk.arm_crash_after_op(crash_op, random_crash_mode(&mut rng));
+                let _ = store.append_batch(&batch, clock.now());
+                assert!(disk.did_crash());
+                crashes.during_append += 1;
+                crashes.during_append_after_signing += history.len() - signed_before;
+                for (i, e) in batch.into_iter().enumerate() {
+                    pending_unacked.push((start_idx + i as u64, e));
                 }
+                need_reopen = true;
+                trace_digest.push((crash_op as u64) ^ 0x2000);
             }
             7 => {
                 // Transient I/O fault (ENOSPC / EIO / ShortWrite / EINTR / FsyncEioWithFalseSuccessTrap).
@@ -2721,15 +2779,15 @@ where
             drop(store);
             // Inject 0..=2 nested crashes during recovery!
             let nested_crashes = if action == 4 { 2 } else { rng.next_usize(3) };
-            for nc in 0..nested_crashes {
+            for _ in 0..nested_crashes {
                 disk.reboot();
-                let crash_op = rng.next_usize(6);
-                let mode = if nc % 2 == 0 {
-                    CrashMode::PowerLoss(UnsyncedDataLossMode::ALL[rng.next_usize(5)])
-                } else {
-                    CrashMode::ProcessKill
+                let syscalls = {
+                    let copy = SimDisk::from_snapshot(&disk.snapshot());
+                    open_store(&copy, &SignerHistory::new(), clock.now());
+                    copy.mutating_op_count()
                 };
-                disk.arm_crash_after_op(crash_op, mode);
+                let signed_before = history.len();
+                disk.arm_crash_after_op(rng.next_usize(syscalls), random_crash_mode(&mut rng));
                 let _ = LogStore::open(
                     disk.clone(),
                     Sha256Oracle,
@@ -2739,6 +2797,9 @@ where
                     ORIGIN.to_vec(),
                     clock.tick().max(1),
                 );
+                assert!(disk.did_crash());
+                crashes.during_recovery += 1;
+                crashes.during_recovery_after_signing += history.len() - signed_before;
             }
 
             disk.reboot();
@@ -2879,6 +2940,7 @@ where
         history: history.records(),
         durable_files: disk.durable_files(),
         trace_digest,
+        crashes,
     }
 }
 
@@ -2901,12 +2963,21 @@ fn randomized_256_seeds_all_fault_classes_and_determinism() {
     let mut replay_baselines: Vec<(u64, SeedRunOutcome)> = Vec::new();
     let replay_seeds = [0u64, 7, 42, 127, total_seeds.saturating_sub(1)];
 
+    let mut crashes = CrashCounts::default();
     for seed in 0..total_seeds {
         let outcome = run_randomized_dst_seed(seed);
+        crashes.during_append += outcome.crashes.during_append;
+        crashes.during_append_after_signing += outcome.crashes.during_append_after_signing;
+        crashes.during_recovery += outcome.crashes.during_recovery;
+        crashes.during_recovery_after_signing += outcome.crashes.during_recovery_after_signing;
         if replay_seeds.contains(&seed) {
             replay_baselines.push((seed, outcome));
         }
     }
+    eprintln!("[DST] {total_seeds} seeds: {crashes:?}");
+    // The last steps of an append are few, so make sure that random crashes really reach them.
+    assert!(crashes.during_append_after_signing * 10 > crashes.during_append);
+    assert!(crashes.during_recovery_after_signing * 20 > crashes.during_recovery);
 
     // Byte-identical seed replay determinism check!
     for (seed, expected) in replay_baselines {

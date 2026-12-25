@@ -65,6 +65,9 @@ pub struct SyscallEvent {
     pub index: usize,
     pub op: SyscallOp,
     pub path: String,
+    /// How many directory entries are unsynced right after this call. A power loss here can keep
+    /// any subset of them.
+    pub unsynced_names: usize,
 }
 
 /// How unsynced (dirty) file data behaves upon a simulated power loss.
@@ -101,6 +104,13 @@ pub enum CrashMode {
     /// Power loss: unsynced dir entries are lost, unsynced file data suffers `UnsyncedDataLossMode`,
     /// locks are released.
     PowerLoss(UnsyncedDataLossMode),
+    /// Power loss that keeps some unsynced directory entries: the `i`-th one survives if bit `i` of
+    /// `survivors` is set. POSIX orders nothing that was not synced, so a later rename can reach the
+    /// disk when an earlier one did not.
+    PowerLossKeepingNames {
+        data: UnsyncedDataLossMode,
+        survivors: u64,
+    },
 }
 
 /// Lying-`fsync` assumption-violation mode (Fault Class 8).
@@ -391,68 +401,93 @@ impl SimDiskState {
         None
     }
 
+    /// Every directory entry that differs from its durable state, in a fixed order.
+    fn unsynced_names(&self) -> Vec<(InodeId, String)> {
+        let mut out = Vec::new();
+        for (&ino, dir) in self.dirs.iter().filter(|(_, dir)| dir.dirty) {
+            let names: BTreeSet<&String> = dir
+                .durable_entries
+                .keys()
+                .chain(dir.volatile_entries.keys())
+                .collect();
+            for name in names {
+                if dir.durable_entries.get(name) != dir.volatile_entries.get(name) {
+                    out.push((ino, name.clone()));
+                }
+            }
+        }
+        out
+    }
+
     fn apply_crash(&mut self, mode: CrashMode) {
         // Locks are always released when the process terminates or power fails.
         self.locked_dirs.clear();
-        match mode {
-            CrashMode::ProcessKill => {
-                // Page cache and dcache survive; clear any pending fsync EIO trap state only if
-                // re-opened cleanly, wait: keep fsync_eio_trapped as-is or false? A new process
-                // opens fresh fds, though on Linux kernel dirty bits were already cleared.
-            }
-            CrashMode::PowerLoss(loss_mode) => {
-                // 1. Revert all directories to durable entries (all unsynced create/rename/mkdir/unlink lost!).
-                for dir in self.dirs.values_mut() {
-                    dir.volatile_entries = dir.durable_entries.clone();
-                    dir.dirty = false;
-                    dir.fsync_eio_trapped = false;
-                }
+        let (loss_mode, survivors) = match mode {
+            // The page cache and dcache belong to the kernel, so they outlive the process.
+            CrashMode::ProcessKill => return,
+            CrashMode::PowerLoss(data) => (data, 0),
+            CrashMode::PowerLossKeepingNames { data, survivors } => (data, survivors),
+        };
 
-                // 2. Collect all inodes reachable from durable root (inode 0).
-                let mut reachable_dirs = BTreeSet::new();
-                let mut reachable_files = BTreeSet::new();
-                let mut stack = vec![0u64];
-                while let Some(dir_ino) = stack.pop() {
-                    if !reachable_dirs.insert(dir_ino) {
-                        continue;
-                    }
-                    if let Some(dir) = self.dirs.get(&dir_ino) {
-                        for target in dir.durable_entries.values() {
-                            match *target {
-                                DirEntryTarget::Dir(c) => stack.push(c),
-                                DirEntryTarget::File(f) => {
-                                    reachable_files.insert(f);
-                                }
-                            }
+        // 1. Keep the chosen unsynced directory entries. Every other change to a directory is lost.
+        for (i, (ino, name)) in self.unsynced_names().into_iter().enumerate() {
+            if i < 64 && survivors >> i & 1 == 1 {
+                let dir = self.dirs.get_mut(&ino).expect("listed above");
+                match dir.volatile_entries.get(&name).cloned() {
+                    Some(target) => dir.durable_entries.insert(name, target),
+                    None => dir.durable_entries.remove(&name),
+                };
+            }
+        }
+        for dir in self.dirs.values_mut() {
+            dir.volatile_entries = dir.durable_entries.clone();
+            dir.dirty = false;
+            dir.fsync_eio_trapped = false;
+        }
+
+        // 2. Collect all inodes reachable from durable root (inode 0).
+        let mut reachable_dirs = BTreeSet::new();
+        let mut reachable_files = BTreeSet::new();
+        let mut stack = vec![0u64];
+        while let Some(dir_ino) = stack.pop() {
+            if !reachable_dirs.insert(dir_ino) {
+                continue;
+            }
+            if let Some(dir) = self.dirs.get(&dir_ino) {
+                for target in dir.durable_entries.values() {
+                    match *target {
+                        DirEntryTarget::Dir(c) => stack.push(c),
+                        DirEntryTarget::File(f) => {
+                            reachable_files.insert(f);
                         }
                     }
                 }
-
-                // 3. Garbage-collect unreachable inodes (orphaned temp files / unsynced dirs).
-                self.dirs.retain(|id, _| reachable_dirs.contains(id));
-                self.files.retain(|id, _| reachable_files.contains(id));
-
-                // 4. Apply unsynced file data loss mode to every dirty reachable file inode.
-                let mut rng = self.rng.clone();
-                for file in self.files.values_mut() {
-                    file.fsync_eio_trapped = false;
-                    if file.dirty {
-                        let damaged = apply_unsynced_file_loss(
-                            &file.durable_data,
-                            &file.volatile_data,
-                            loss_mode,
-                            &mut rng,
-                        );
-                        file.durable_data = damaged.clone();
-                        file.volatile_data = damaged;
-                        file.dirty = false;
-                    } else {
-                        file.volatile_data = file.durable_data.clone();
-                    }
-                }
-                self.rng = rng;
             }
         }
+
+        // 3. Garbage-collect unreachable inodes (orphaned temp files / unsynced dirs).
+        self.dirs.retain(|id, _| reachable_dirs.contains(id));
+        self.files.retain(|id, _| reachable_files.contains(id));
+
+        // 4. Apply unsynced file data loss mode to every dirty reachable file inode.
+        let mut rng = self.rng.clone();
+        for file in self.files.values_mut() {
+            file.fsync_eio_trapped = false;
+            if file.dirty {
+                let damaged = apply_unsynced_file_loss(
+                    &file.durable_data,
+                    &file.volatile_data,
+                    loss_mode,
+                    &mut rng,
+                );
+                file.durable_data = damaged.clone();
+                file.volatile_data = damaged;
+                file.dirty = false;
+            } else {
+                file.volatile_data = file.durable_data.clone();
+            }
+        }
+        self.rng = rng;
     }
 
     fn collect_durable_files(&self) -> BTreeMap<String, Vec<u8>> {
@@ -1139,6 +1174,7 @@ impl SimDisk {
                 index: idx,
                 op,
                 path: path.to_string(),
+                unsynced_names: st.unsynced_names().len(),
             };
             if st.record_syscalls {
                 st.syscall_log.push(ev.clone());
