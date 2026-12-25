@@ -123,6 +123,8 @@ if [[ "$MODE" == "all" || "$MODE" == "verus" ]]; then
   WITNESS_OUT="$(mktemp)"
   trap 'rm -f "$VERUS_OUT" "$WITNESS_OUT"' EXIT
 
+  # If nothing changed since the last run, cargo replays old output instead of proving anything.
+  "${VERUS_ENV_PREFIX[@]}" cargo clean $OFFLINE_FLAG -p tlog-core
   "${VERUS_ENV_PREFIX[@]}" \
     "$VERUS_BIN/cargo-verus" verify $OFFLINE_FLAG --manifest-path crates/tlog-core/Cargo.toml | tee "$VERUS_OUT"
   if ! grep -qE "verification results:: [1-9][0-9]* verified, 0 errors" "$VERUS_OUT"; then
