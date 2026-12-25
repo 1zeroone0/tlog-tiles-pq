@@ -467,13 +467,19 @@ func main() {
 	flag.StringVar(&proofPath, "verify-proof", "", "path to a tlog-proof file to verify for the log entry on stdin")
 	flag.StringVar(&policyPath, "policy", "", "path to the policy file for --verify-proof")
 	flag.Parse()
+	given := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
 
+	// Whoever asks for a check must never get the exit code of a successful generator run.
 	var err error
-	if verifyMode {
+	switch {
+	case flag.NArg() > 0:
+		err = fmt.Errorf("unexpected argument %q", flag.Arg(0))
+	case verifyMode:
 		err = runVerifyNote(notePath, origin, vkeys)
-	} else if proofPath != "" {
+	case given["verify-proof"] || given["policy"]:
 		err = runVerifyProof(proofPath, policyPath)
-	} else {
+	default:
 		err = runGenerate(outPath)
 	}
 	if err != nil {
