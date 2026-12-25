@@ -6,6 +6,7 @@
 //! - `2`: Invalid CLI arguments or usage error.
 
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
@@ -45,60 +46,16 @@ impl fmt::Display for CliError {
     }
 }
 
-enum Command {
-    Help,
-    Checkpoint(CheckpointArgs),
-    Inclusion(InclusionArgs),
-    Consistency(ConsistencyArgs),
-    AuditDir(AuditDirArgs),
-}
-
-struct CheckpointArgs {
-    origin: String,
-    vkeys: Vec<String>,
-    checkpoint: String,
-}
-
-struct InclusionArgs {
-    origin: String,
-    vkeys: Vec<String>,
-    checkpoint: String,
-    tiles: String,
-    index: u64,
-    entry: String,
-}
-
-struct ConsistencyArgs {
-    origin: String,
-    vkeys: Vec<String>,
-    old_checkpoint: String,
-    new_checkpoint: String,
-    tiles: String,
-}
-
-struct AuditDirArgs {
-    origin: String,
-    vkeys: Vec<String>,
-    log_dir: String,
-}
-
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = match env::args_os()
-        .skip(1)
-        .map(|a| {
-            a.into_string()
-                .map_err(|_| CliError::Usage("command-line arguments must be valid UTF-8".into()))
-        })
-        .collect()
-    {
-        Ok(args) => args,
-        Err(err) => {
-            eprintln!("error: {err}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
+    let args: Result<Vec<String>, OsString> =
+        env::args_os().skip(1).map(OsString::into_string).collect();
+    let result = match args {
+        Ok(args) => run(&args),
+        Err(_) => Err(CliError::Usage(
+            "command-line arguments must be valid UTF-8".to_string(),
+        )),
     };
-
-    match parse_args(&raw_args).and_then(run_command) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Usage(msg)) => {
             eprintln!("error: {msg}\n\n{USAGE}");
@@ -111,274 +68,70 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<Command, CliError> {
-    let Some((subcmd, rest)) = args.split_first() else {
+fn run(args: &[String]) -> Result<(), CliError> {
+    let Some((command, rest)) = args.split_first() else {
         return Err(CliError::Usage("missing subcommand".to_string()));
     };
-
-    match subcmd.as_str() {
-        "-h" | "--help" | "help" => Ok(Command::Help),
-        "checkpoint" => parse_checkpoint_args(rest),
-        "inclusion" => parse_inclusion_args(rest),
-        "consistency" => parse_consistency_args(rest),
-        "audit-dir" => parse_audit_dir_args(rest),
+    if command == "help" || args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    match command.as_str() {
+        "checkpoint" => cmd_checkpoint(rest),
+        "inclusion" => cmd_inclusion(rest),
+        "consistency" => cmd_consistency(rest),
+        "audit-dir" => cmd_audit_dir(rest),
         other => Err(CliError::Usage(format!("unknown subcommand '{other}'"))),
     }
 }
 
-fn next_flag_value<'a, I>(
-    flag: &str,
-    inline: Option<&'a str>,
-    iter: &mut I,
-) -> Result<String, CliError>
-where
-    I: Iterator<Item = &'a String>,
-{
-    if let Some(val) = inline {
-        return Ok(val.to_string());
-    }
-    iter.next()
-        .cloned()
-        .ok_or_else(|| CliError::Usage(format!("missing value for {flag}")))
-}
+/// The `--flag value` and `--flag=value` arguments of one subcommand.
+struct Flags(Vec<(String, String)>);
 
-fn set_once(slot: &mut Option<String>, flag: &str, val: String) -> Result<(), CliError> {
-    if slot.is_some() {
-        return Err(CliError::Usage(format!("duplicate flag {flag}")));
-    }
-    *slot = Some(val);
-    Ok(())
-}
-
-fn require_flag(slot: Option<String>, flag: &str) -> Result<String, CliError> {
-    slot.ok_or_else(|| CliError::Usage(format!("missing required flag {flag}")))
-}
-
-fn require_vkeys(vkeys: Vec<String>) -> Result<Vec<String>, CliError> {
-    if vkeys.is_empty() {
-        return Err(CliError::Usage(
-            "missing required flag --vkey (at least one required)".to_string(),
-        ));
-    }
-    Ok(vkeys)
-}
-
-fn split_flag(arg: &str) -> (&str, Option<&str>) {
-    if !arg.starts_with("--") {
-        return (arg, None);
-    }
-    match arg.split_once('=') {
-        Some((flag, val)) => (flag, Some(val)),
-        None => (arg, None),
-    }
-}
-
-fn parse_checkpoint_args(args: &[String]) -> Result<Command, CliError> {
-    let mut origin = None;
-    let mut vkeys = Vec::new();
-    let mut checkpoint = None;
-    let mut iter = args.iter();
-
-    while let Some(arg) = iter.next() {
-        if arg == "-h" || arg == "--help" {
-            return Ok(Command::Help);
-        }
-        let (flag, inline) = split_flag(arg);
-        match flag {
-            "--origin" => set_once(
-                &mut origin,
-                "--origin",
-                next_flag_value("--origin", inline, &mut iter)?,
-            )?,
-            "--vkey" => vkeys.push(next_flag_value("--vkey", inline, &mut iter)?),
-            "--checkpoint" => set_once(
-                &mut checkpoint,
-                "--checkpoint",
-                next_flag_value("--checkpoint", inline, &mut iter)?,
-            )?,
-            _ => {
-                return Err(CliError::Usage(format!(
-                    "unexpected argument '{arg}' for subcommand 'checkpoint'"
-                )));
+impl Flags {
+    fn parse(args: &[String], known: &[&str]) -> Result<Self, CliError> {
+        let mut found = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (arg.as_str(), None),
+            };
+            if !known.contains(&flag) {
+                return Err(CliError::Usage(format!("unexpected argument '{arg}'")));
             }
+            let value = inline
+                .or_else(|| args.next().cloned())
+                .ok_or_else(|| CliError::Usage(format!("missing value for {flag}")))?;
+            found.push((flag.to_string(), value));
         }
+        Ok(Self(found))
     }
 
-    Ok(Command::Checkpoint(CheckpointArgs {
-        origin: require_flag(origin, "--origin")?,
-        vkeys: require_vkeys(vkeys)?,
-        checkpoint: require_flag(checkpoint, "--checkpoint")?,
-    }))
-}
-
-fn parse_inclusion_args(args: &[String]) -> Result<Command, CliError> {
-    let mut origin = None;
-    let mut vkeys = Vec::new();
-    let mut checkpoint = None;
-    let mut tiles = None;
-    let mut index_raw = None;
-    let mut entry = None;
-    let mut iter = args.iter();
-
-    while let Some(arg) = iter.next() {
-        if arg == "-h" || arg == "--help" {
-            return Ok(Command::Help);
+    /// Every value of a flag that must appear at least once.
+    fn all(&self, flag: &str) -> Result<Vec<&str>, CliError> {
+        let values: Vec<&str> = self
+            .0
+            .iter()
+            .filter(|(name, _)| name == flag)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if values.is_empty() {
+            return Err(CliError::Usage(format!("missing required flag {flag}")));
         }
-        let (flag, inline) = split_flag(arg);
-        match flag {
-            "--origin" => set_once(
-                &mut origin,
-                "--origin",
-                next_flag_value("--origin", inline, &mut iter)?,
-            )?,
-            "--vkey" => vkeys.push(next_flag_value("--vkey", inline, &mut iter)?),
-            "--checkpoint" => set_once(
-                &mut checkpoint,
-                "--checkpoint",
-                next_flag_value("--checkpoint", inline, &mut iter)?,
-            )?,
-            "--tiles" => set_once(
-                &mut tiles,
-                "--tiles",
-                next_flag_value("--tiles", inline, &mut iter)?,
-            )?,
-            "--index" => set_once(
-                &mut index_raw,
-                "--index",
-                next_flag_value("--index", inline, &mut iter)?,
-            )?,
-            "--entry" => set_once(
-                &mut entry,
-                "--entry",
-                next_flag_value("--entry", inline, &mut iter)?,
-            )?,
-            _ => {
-                return Err(CliError::Usage(format!(
-                    "unexpected argument '{arg}' for subcommand 'inclusion'"
-                )));
-            }
-        }
+        Ok(values)
     }
 
-    let index_str = require_flag(index_raw, "--index")?;
-    let index = index_str
-        .parse::<u64>()
-        .map_err(|e| CliError::Usage(format!("invalid --index '{index_str}': {e}")))?;
-
-    Ok(Command::Inclusion(InclusionArgs {
-        origin: require_flag(origin, "--origin")?,
-        vkeys: require_vkeys(vkeys)?,
-        checkpoint: require_flag(checkpoint, "--checkpoint")?,
-        tiles: require_flag(tiles, "--tiles")?,
-        index,
-        entry: require_flag(entry, "--entry")?,
-    }))
-}
-
-fn parse_consistency_args(args: &[String]) -> Result<Command, CliError> {
-    let mut origin = None;
-    let mut vkeys = Vec::new();
-    let mut old_checkpoint = None;
-    let mut new_checkpoint = None;
-    let mut tiles = None;
-    let mut iter = args.iter();
-
-    while let Some(arg) = iter.next() {
-        if arg == "-h" || arg == "--help" {
-            return Ok(Command::Help);
+    /// The value of a flag that must appear exactly once.
+    fn one(&self, flag: &str) -> Result<&str, CliError> {
+        match self.all(flag)?[..] {
+            [value] => Ok(value),
+            _ => Err(CliError::Usage(format!("duplicate flag {flag}"))),
         }
-        let (flag, inline) = split_flag(arg);
-        match flag {
-            "--origin" => set_once(
-                &mut origin,
-                "--origin",
-                next_flag_value("--origin", inline, &mut iter)?,
-            )?,
-            "--vkey" => vkeys.push(next_flag_value("--vkey", inline, &mut iter)?),
-            "--old" => set_once(
-                &mut old_checkpoint,
-                "--old",
-                next_flag_value("--old", inline, &mut iter)?,
-            )?,
-            "--new" => set_once(
-                &mut new_checkpoint,
-                "--new",
-                next_flag_value("--new", inline, &mut iter)?,
-            )?,
-            "--tiles" => set_once(
-                &mut tiles,
-                "--tiles",
-                next_flag_value("--tiles", inline, &mut iter)?,
-            )?,
-            _ => {
-                return Err(CliError::Usage(format!(
-                    "unexpected argument '{arg}' for subcommand 'consistency'"
-                )));
-            }
-        }
-    }
-
-    Ok(Command::Consistency(ConsistencyArgs {
-        origin: require_flag(origin, "--origin")?,
-        vkeys: require_vkeys(vkeys)?,
-        old_checkpoint: require_flag(old_checkpoint, "--old")?,
-        new_checkpoint: require_flag(new_checkpoint, "--new")?,
-        tiles: require_flag(tiles, "--tiles")?,
-    }))
-}
-
-fn parse_audit_dir_args(args: &[String]) -> Result<Command, CliError> {
-    let mut origin = None;
-    let mut vkeys = Vec::new();
-    let mut log_dir = None;
-    let mut iter = args.iter();
-
-    while let Some(arg) = iter.next() {
-        if arg == "-h" || arg == "--help" {
-            return Ok(Command::Help);
-        }
-        let (flag, inline) = split_flag(arg);
-        match flag {
-            "--origin" => set_once(
-                &mut origin,
-                "--origin",
-                next_flag_value("--origin", inline, &mut iter)?,
-            )?,
-            "--vkey" => vkeys.push(next_flag_value("--vkey", inline, &mut iter)?),
-            "--log-dir" => set_once(
-                &mut log_dir,
-                "--log-dir",
-                next_flag_value("--log-dir", inline, &mut iter)?,
-            )?,
-            _ => {
-                return Err(CliError::Usage(format!(
-                    "unexpected argument '{arg}' for subcommand 'audit-dir'"
-                )));
-            }
-        }
-    }
-
-    Ok(Command::AuditDir(AuditDirArgs {
-        origin: require_flag(origin, "--origin")?,
-        vkeys: require_vkeys(vkeys)?,
-        log_dir: require_flag(log_dir, "--log-dir")?,
-    }))
-}
-
-fn run_command(cmd: Command) -> Result<(), CliError> {
-    match cmd {
-        Command::Help => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        Command::Checkpoint(args) => cmd_checkpoint(&args),
-        Command::Inclusion(args) => cmd_inclusion(&args),
-        Command::Consistency(args) => cmd_consistency(&args),
-        Command::AuditDir(args) => cmd_audit_dir(&args),
     }
 }
 
-fn parse_vkeys(raw_vkeys: &[String]) -> Result<Vec<VerifierKey>, CliError> {
+fn parse_vkeys(raw_vkeys: &[&str]) -> Result<Vec<VerifierKey>, CliError> {
     let mut out = Vec::with_capacity(raw_vkeys.len());
     for (idx, raw) in raw_vkeys.iter().enumerate() {
         let vk = VerifiedTlogCore::parse_vkey(&Sha256Oracle, raw.as_bytes())
@@ -467,9 +220,13 @@ fn resolve_public_dir(log_dir: &str) -> Result<String, CliError> {
     )))
 }
 
-fn cmd_checkpoint(args: &CheckpointArgs) -> Result<(), CliError> {
-    let vkeys = parse_vkeys(&args.vkeys)?;
-    let verified = load_checkpoint(&args.checkpoint, "checkpoint", &args.origin, &vkeys)?;
+fn cmd_checkpoint(args: &[String]) -> Result<(), CliError> {
+    let flags = Flags::parse(args, &["--origin", "--vkey", "--checkpoint"])?;
+    let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
+    let checkpoint = flags.one("--checkpoint")?;
+
+    let vkeys = parse_vkeys(&vkeys)?;
+    let verified = load_checkpoint(checkpoint, "checkpoint", origin, &vkeys)?;
 
     let origin = String::from_utf8_lossy(verified.origin());
     let root_hex = hex_hash(verified.root_hash());
@@ -484,15 +241,33 @@ fn cmd_checkpoint(args: &CheckpointArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
-    let vkeys = parse_vkeys(&args.vkeys)?;
-    let verified = load_checkpoint(&args.checkpoint, "checkpoint", &args.origin, &vkeys)?;
+fn cmd_inclusion(args: &[String]) -> Result<(), CliError> {
+    let flags = Flags::parse(
+        args,
+        &[
+            "--origin",
+            "--vkey",
+            "--checkpoint",
+            "--tiles",
+            "--index",
+            "--entry",
+        ],
+    )?;
+    let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
+    let (checkpoint, tiles) = (flags.one("--checkpoint")?, flags.one("--tiles")?);
+    let (index, entry) = (flags.one("--index")?, flags.one("--entry")?);
+    let index = index
+        .parse::<u64>()
+        .map_err(|e| CliError::Usage(format!("invalid --index '{index}': {e}")))?;
 
-    let entry_bytes = read_bytes(&args.entry, "entry", MAX_ENTRY_BYTES)?;
+    let vkeys = parse_vkeys(&vkeys)?;
+    let verified = load_checkpoint(checkpoint, "checkpoint", origin, &vkeys)?;
+
+    let entry_bytes = read_bytes(entry, "entry", MAX_ENTRY_BYTES)?;
     let leaf_hash = VerifiedTlogCore::leaf_hash(&Sha256Oracle, &entry_bytes)
         .map_err(|e| CliError::Verify(format!("failed to hash entry: {e:?}")))?;
 
-    let tiles_dir = resolve_tiles_dir(&args.tiles)?;
+    let tiles_dir = resolve_tiles_dir(tiles)?;
     let fs = RealFs::open_existing(&tiles_dir)
         .map_err(|e| CliError::Verify(format!("failed to open tiles dir '{tiles_dir}': {e}")))?;
     let proof = build_inclusion_proof_from_tiles(
@@ -500,13 +275,13 @@ fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
         &Sha256Oracle,
         &tiles_dir,
         verified.tree_size(),
-        args.index,
+        index,
     )
     .map_err(|e| CliError::Verify(format!("failed to build inclusion proof from tiles: {e}")))?;
 
     VerifiedTlogCore::verify_inclusion(
         &Sha256Oracle,
-        args.index,
+        index,
         verified.tree_size(),
         leaf_hash,
         &proof,
@@ -515,23 +290,30 @@ fn cmd_inclusion(args: &InclusionArgs) -> Result<(), CliError> {
     .map_err(|e| CliError::Verify(format!("inclusion proof verification failed: {e:?}")))?;
 
     println!(
-        "OK inclusion index={} tree_size={} proof_len={}",
-        args.index,
+        "OK inclusion index={index} tree_size={} proof_len={}",
         verified.tree_size(),
         proof.len()
     );
     Ok(())
 }
 
-fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
-    let vkeys = parse_vkeys(&args.vkeys)?;
-    let old_cp = load_checkpoint(&args.old_checkpoint, "old checkpoint", &args.origin, &vkeys)?;
-    let new_cp = load_checkpoint(&args.new_checkpoint, "new checkpoint", &args.origin, &vkeys)?;
+fn cmd_consistency(args: &[String]) -> Result<(), CliError> {
+    let flags = Flags::parse(args, &["--origin", "--vkey", "--old", "--new", "--tiles"])?;
+    let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
+    let (old, new, tiles) = (
+        flags.one("--old")?,
+        flags.one("--new")?,
+        flags.one("--tiles")?,
+    );
+
+    let vkeys = parse_vkeys(&vkeys)?;
+    let old_cp = load_checkpoint(old, "old checkpoint", origin, &vkeys)?;
+    let new_cp = load_checkpoint(new, "new checkpoint", origin, &vkeys)?;
 
     let mut witness = VerifiedTlogCore::witness_init(
         &Sha256Oracle,
         &RealSignatureOracle,
-        args.origin.as_bytes(),
+        origin.as_bytes(),
         &vkeys,
     );
     VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &old_cp, &[])
@@ -540,7 +322,7 @@ fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
     let old_size = old_cp.tree_size();
     let new_size = new_cp.tree_size();
     let proof = if old_size > 0 && old_size < new_size {
-        let tiles_dir = resolve_tiles_dir(&args.tiles)?;
+        let tiles_dir = resolve_tiles_dir(tiles)?;
         let fs = RealFs::open_existing(&tiles_dir).map_err(|e| {
             CliError::Verify(format!("failed to open tiles dir '{tiles_dir}': {e}"))
         })?;
@@ -570,9 +352,13 @@ fn cmd_consistency(args: &ConsistencyArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_audit_dir(args: &AuditDirArgs) -> Result<(), CliError> {
-    let vkeys = parse_vkeys(&args.vkeys)?;
-    let public_dir = resolve_public_dir(&args.log_dir)?;
+fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
+    let flags = Flags::parse(args, &["--origin", "--vkey", "--log-dir"])?;
+    let (origin, vkeys) = (flags.one("--origin")?, flags.all("--vkey")?);
+    let log_dir = flags.one("--log-dir")?;
+
+    let vkeys = parse_vkeys(&vkeys)?;
+    let public_dir = resolve_public_dir(log_dir)?;
     let fs = RealFs::open_existing(&public_dir)
         .map_err(|e| CliError::Verify(format!("failed to open public dir '{public_dir}': {e}")))?;
     let summary = audit_log_dir(
@@ -580,7 +366,7 @@ fn cmd_audit_dir(args: &AuditDirArgs) -> Result<(), CliError> {
         &Sha256Oracle,
         &RealSignatureOracle,
         &public_dir,
-        args.origin.as_bytes(),
+        origin.as_bytes(),
         &vkeys,
     )
     .map_err(|e| CliError::Verify(format!("audit-dir failed: {e}")))?;

@@ -703,6 +703,20 @@ fn cli_usage_and_argument_validation() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr_str(&out).contains("Usage:"));
 
+    // A flag given twice, or without a value -> exit 2. Taking one of two origins would be a guess.
+    let out = run_cli(&[
+        "checkpoint",
+        "--origin=a",
+        "--origin=b",
+        "--vkey=k",
+        "--checkpoint=/nonexistent",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_str(&out).contains("duplicate flag --origin"));
+    let out = run_cli(&["checkpoint", "--origin"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_str(&out).contains("missing value for --origin"));
+
     // Missing required --vkey -> exit 2.
     let out = run_cli(&[
         "checkpoint",
