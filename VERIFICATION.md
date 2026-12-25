@@ -20,7 +20,7 @@ What is proven, tested, and trusted, and what none of it covers.
 | Confinement to the log's folder (`fs.rs`) | **Tested** | `cap-std` opens every file and refuses links that lead out. | |
 | Single writer | **Tested** | Folder lock, and a check for `fork`. | Network file systems. A copy of log and key on another machine. |
 | Old copies of the log | **Tested** | When `tlog-publish` opens a log, every witness must sign its current tree. One that signed a larger tree refuses. | Entries that no witness has signed for. Without a witness, nothing notices. |
-| Checking documents (`verify-proof`) | **Tested** | Tested code parses proofs and policies, proven code decides. Go's `torchwood` accepts the same proofs under the same policy in a live test. | That a result was unknown before, or its commitment the only one: a proof orders two log entries. Nothing holds if the publisher and all witnesses lie together. |
+| Checking documents (`verify-proof`) | **Tested** | Tested code parses proofs and policies, proven code decides. Go's `torchwood` accepts the same proofs under the same policy in a live test. | That a result was unknown before, or its commitment the only one: a proof orders two log entries. Nothing holds if the publisher and all witnesses lie together. A document that is a pipe or a device is read until it ends. |
 | Publishing (`tlog-publish`) | **Tested** | Every proof passes the reader's check before it is written. The real program is killed at 40 moments of a run, and each document still ends up logged once. `litewitness` cosigns in a live test. | The secret key is a file that only its owner can read. TLS is left to `rustls`. |
 | Verus, Z3, `rustc` | **Trusted** | CI pins Verus and its compiler. | |
 

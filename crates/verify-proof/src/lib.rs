@@ -350,7 +350,8 @@ pub struct Logged {
     pub index: u64,
     /// Entries in the tree that the log and the witnesses signed.
     pub tree_size: u64,
-    /// Unix time by which every witness had signed that tree, by their own clocks.
+    /// Unix time by which every witness had signed that tree, by their own clocks. The order of two
+    /// entries comes from the trees and not from these times, which can go back if a clock is set.
     pub witnessed_at: u64,
 }
 
