@@ -71,8 +71,21 @@ scan_forbidden() {
   fi
 }
 
-scan_forbidden '\b(assume|admit|assume_specification)\b|assume_|axiom[[:space:]]+fn|verifier::external|#\[verifier\(|external_body|exec_allows_no_decreases_clause|\bunsafe\b|cfg!?\([[:space:]]*(not\([[:space:]]*)?verus_keep_ghost|cfg!\([[:space:]]*debug_assertions|#\[path|include!' crates/tlog-core/src "verification/soundness escape hatch"
+scan_forbidden '\b(assume|admit|assume_specification)\b|assume_|axiom[[:space:]]+fn|verifier::external|#\[verifier\(|external_body|exec_allows_no_decreases_clause|\bunsafe\b|#\[path|include!' crates/tlog-core/src "verification/soundness escape hatch"
 scan_forbidden '\[patch' Cargo.toml "vstd/dependency patch override"
+
+# Conditional compilation could show Verus different code from the code that ships. Only tests and
+# the sentinel need it, so any other mention of `cfg` fails.
+if ! find crates/tlog-core/src -name '*.rs' -exec awk '
+    /cfg/ && !/^#\[cfg\((test|feature = "non_vacuity_witness")\)\]$/ {
+      print FILENAME ":" FNR ": " $0
+      bad = 1
+    }
+    END { exit bad }' {} + >&2; then
+  echo "ERROR: forbidden conditional compilation in crates/tlog-core/src" >&2
+  exit 1
+fi
+
 if find crates/tlog-core -name 'build.rs' | grep -q .; then
   echo "ERROR: build.rs is forbidden in tlog-core!" >&2
   exit 1
