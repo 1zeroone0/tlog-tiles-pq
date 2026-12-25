@@ -376,6 +376,10 @@ fn policy_files_are_read_strictly() {
             "log <ed>\nwitness a <w7>\nwitness b <w7 renamed>\ngroup g all a b\nquorum g\n",
             "listed twice",
         ),
+        (
+            "log <ed>\nwitness a <w7>\nwitness b <w7 renamed>\nquorum a\n",
+            "listed twice",
+        ),
     ] {
         match parse(text) {
             Err(VerifyError::Policy(msg)) => assert!(msg.contains(why), "{text}gave: {msg}"),

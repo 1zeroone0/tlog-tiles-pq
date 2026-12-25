@@ -171,8 +171,10 @@ impl Policy {
     ///   commitment and the other for the result, and neither would have compared the two trees.
     pub fn parse(file: &[u8]) -> Result<Self, VerifyError> {
         let mut log_keys = Vec::new();
-        // Each name stands for the witnesses that must sign: one, or all members of a group.
-        let mut names: BTreeMap<&[u8], Vec<TrustedWitness>> = BTreeMap::new();
+        let mut witnesses = Vec::new();
+        // Each name stands for the witnesses that must sign, by their positions in `witnesses`: one,
+        // or all members of a group.
+        let mut names: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
         let mut grouped: BTreeSet<&[u8]> = BTreeSet::new();
         let mut quorum = None;
 
@@ -193,7 +195,7 @@ impl Policy {
                 .filter(|word| !word.is_empty())
                 .collect();
 
-            let (name, witnesses) = match words[..] {
+            let (name, must_sign) = match words[..] {
                 [] => continue,
                 [first, ..] if first[0] == b'#' => continue,
                 [b"log", vkey] | [b"log", vkey, _] => {
@@ -203,7 +205,8 @@ impl Policy {
                 [b"witness", name, vkey] | [b"witness", name, vkey, _] => {
                     let url = words.get(3).map(|url| String::from_utf8_lossy(url).into());
                     let key = parse_key(vkey)?;
-                    (name, vec![TrustedWitness { key, url }])
+                    witnesses.push(TrustedWitness { key, url });
+                    (name, vec![witnesses.len() - 1])
                 }
                 [b"group", name, needed, ref members @ ..] if !members.is_empty() => {
                     let needed = match needed {
@@ -214,40 +217,41 @@ impl Policy {
                     if needed != members.len() as u64 {
                         return Err(refuse("not every member of this group would have to sign"));
                     }
-                    let mut witnesses = Vec::new();
+                    let mut must_sign = Vec::new();
                     for &member in members {
                         if !grouped.insert(member) {
                             return Err(refuse("a member is already in a group"));
                         }
-                        let member = names.get(member).ok_or_else(|| refuse("unknown member"))?;
-                        witnesses.extend(member.iter().cloned());
+                        must_sign
+                            .extend(names.get(member).ok_or_else(|| refuse("unknown member"))?);
                     }
-                    (name, witnesses)
+                    (name, must_sign)
                 }
                 [b"quorum", b"none"] => {
                     return Err(refuse("without a witness, nothing shows when"))
                 }
                 [b"quorum", name] => {
-                    let witnesses = names.get(name).ok_or_else(|| refuse("unknown quorum"))?;
-                    if quorum.replace(witnesses.clone()).is_some() {
+                    let must_sign = names.get(name).ok_or_else(|| refuse("unknown quorum"))?;
+                    if quorum.replace(must_sign.clone()).is_some() {
                         return Err(refuse("second quorum line"));
                     }
                     continue;
                 }
                 _ => return Err(refuse("not a log, witness, group or quorum line")),
             };
-            if name == b"none" || names.insert(name, witnesses).is_some() {
+            if name == b"none" || names.insert(name, must_sign).is_some() {
                 return Err(refuse("this name is taken"));
             }
         }
-        let witnesses = quorum.ok_or_else(|| VerifyError::Policy("no quorum line".into()))?;
-        Self::new(log_keys, witnesses)
+        let quorum = quorum.ok_or_else(|| VerifyError::Policy("no quorum line".into()))?;
+        Self::new(log_keys, &witnesses, &quorum)
     }
 
     /// Refuses keys that would make "witnessed" mean less than it says.
     fn new(
         log_keys: Vec<VerifierKey>,
-        witnesses: Vec<TrustedWitness>,
+        listed: &[TrustedWitness],
+        quorum: &[usize],
     ) -> Result<Self, VerifyError> {
         let refuse = |why: &str| Err(VerifyError::Policy(why.into()));
         let Some(first) = log_keys.first() else {
@@ -256,6 +260,7 @@ impl Policy {
         if log_keys.iter().any(|key| key.key_name != first.key_name) {
             return refuse("the log lines name more than one log");
         }
+        let witnesses: Vec<_> = quorum.iter().map(|&at| listed[at].clone()).collect();
         if witnesses
             .iter()
             .any(|witness| witness.key.sig_type != SignatureType::MlDsa44CheckpointCosig)
@@ -266,7 +271,7 @@ impl Policy {
         }
         let mut public_keys: Vec<&[u8]> = log_keys
             .iter()
-            .chain(witnesses.iter().map(|witness| &witness.key))
+            .chain(listed.iter().map(|witness| &witness.key))
             .map(|key| key.public_key.as_slice())
             .collect();
         public_keys.sort_unstable();
