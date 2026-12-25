@@ -4,6 +4,7 @@ members = [
     "crates/tlog-crypto",
     "crates/tlog-store",
     "crates/tlog-dst",
+    "crates/tlog-publish",
     "crates/verify-proof",
 ]
 resolver = "2"
