@@ -149,6 +149,21 @@ fn attach_live_concurrent_reader<H, V>(
     });
 }
 
+/// Whatever `open` reports must survive a power failure from then on, even if the checkpoint was put
+/// in place by a process that was killed before it could sync it.
+fn assert_reported_checkpoint_is_durable<H, V, S>(
+    disk: &SimDisk,
+    store: &LogStore<SimDisk, H, V, S>,
+) where
+    H: HashOracle,
+    V: SignatureOracle,
+    S: CheckpointSigner,
+{
+    let durable = disk.durable_files();
+    let on_disk = durable.get("/log/public/checkpoint").map(Vec::as_slice);
+    assert_eq!(on_disk, Some(store.checkpoint_bytes()));
+}
+
 /// Crashes one append after every single syscall it makes, in every way [`all_crash_modes`] lists,
 /// then recovers with `LogStore::open` and verifies all invariants.
 ///
@@ -320,6 +335,7 @@ fn run_exhaustive_boundary_real_hybrid(pre_size: u64, batch_len: usize, seed: u6
                         ev.op, ev.path
                     )
                 });
+                assert_reported_checkpoint_is_durable(&disk, &store);
                 store.tree_size()
             };
             disk.clear_observer();
@@ -395,15 +411,9 @@ fn exhaustive_crash_while_creating_a_log() {
     };
     let dry_disk = SimDisk::new(1005);
     dry_disk.set_record_syscalls(true);
-    drop(open(&dry_disk, 100).expect("create"));
+    let store = open(&dry_disk, 100).expect("create");
+    assert_reported_checkpoint_is_durable(&dry_disk, &store);
     let trace = dry_disk.syscall_log();
-
-    // Once `open` returns, no power failure can make the log look new again.
-    let signed = dry_disk.durable_files();
-    assert_eq!(
-        signed.keys().collect::<Vec<_>>(),
-        ["/log/public/checkpoint"]
-    );
 
     let mut crash_points = 0;
     for (k, event) in trace.iter().enumerate() {
@@ -417,6 +427,7 @@ fn exhaustive_crash_while_creating_a_log() {
             let mut store = open(&disk, 101)
                 .unwrap_or_else(|e| panic!("after crash k={k} on {event:?}, mode={mode:?}: {e}"));
             assert_eq!(store.tree_size(), 0);
+            assert_reported_checkpoint_is_durable(&disk, &store);
             store.append_batch(&[b"first"], 102).expect("append");
             crash_points += 1;
         }

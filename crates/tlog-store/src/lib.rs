@@ -208,6 +208,8 @@ mod tests {
         locked: BTreeSet<String>,
         pid: u32,
         fail_write_after: Option<usize>,
+        /// This file gets one wrong bit as it is put in place.
+        damaged: Option<String>,
     }
 
     #[derive(Clone)]
@@ -356,10 +358,13 @@ mod tests {
             let from_norm = trim_trailing_slashes(from).to_string();
             let to_norm = trim_trailing_slashes(to).to_string();
             let mut st = self.state.borrow_mut();
-            let data = st
+            let mut data = st
                 .files
                 .remove(&from_norm)
                 .ok_or(FsError::NotFound(from_norm))?;
+            if st.damaged.as_ref() == Some(&to_norm) {
+                data[0] ^= 1;
+            }
             if let Some(p) = parent_dir(&to_norm) {
                 if !st.dirs.contains(p) {
                     return Err(FsError::NotFound(p.to_string()));
@@ -1242,6 +1247,19 @@ mod tests {
         let err = store.append_batch(&["one more"], 1).unwrap_err();
         assert!(matches!(err, StoreError::Corruption(_)), "{err}");
         assert!(store.is_poisoned());
+        assert_eq!(signer.call_count(), signed_before, "must not sign");
+    }
+
+    #[test]
+    fn append_does_not_sign_for_a_tile_that_was_written_wrong() {
+        let fs = MemFs::new();
+        let signer = MockSigner::new();
+        let mut store = open_log(&fs, &signer).expect("open");
+        let signed_before = signer.call_count();
+
+        fs.state.borrow_mut().damaged = Some("/log/public/tile/0/000.p/1".to_string());
+        let err = store.append_batch(&["entry"], 1).unwrap_err();
+        assert!(matches!(err, StoreError::Corruption(_)), "{err}");
         assert_eq!(signer.call_count(), signed_before, "must not sign");
     }
 
