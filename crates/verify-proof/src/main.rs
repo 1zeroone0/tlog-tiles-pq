@@ -5,8 +5,6 @@
 //! - `1`: Cryptographic, policy, proof, or I/O verification failed.
 //! - `2`: Invalid CLI arguments or usage error.
 
-use std::env;
-use std::ffi::OsString;
 use std::fs::File;
 use std::path::Path;
 use std::process::ExitCode;
@@ -19,7 +17,7 @@ use tlog_store::{
     audit_log_dir, build_consistency_proof_from_tiles, build_inclusion_proof_from_tiles,
     read_at_most, RealFs,
 };
-use verify_proof::flags::{Flags, UsageError};
+use verify_proof::cli::{self, CliError, Flags};
 use verify_proof::{
     commitment_entry, hash_document, hex, verify_result, Policy, TlogProof, VerifyError,
 };
@@ -40,69 +38,27 @@ Notes:
   The proof of each document is read from <document>.tlog-proof.
   Exit 0 = verified, 1 = verification/I/O error, 2 = CLI usage error.";
 
-enum CliError {
-    Usage(String),
-    Verify(String),
-}
-
-impl From<UsageError> for CliError {
-    fn from(e: UsageError) -> Self {
-        Self::Usage(e.0)
-    }
-}
-
-impl From<VerifyError> for CliError {
-    fn from(e: VerifyError) -> Self {
-        Self::Verify(e.to_string())
-    }
-}
-
 fn main() -> ExitCode {
-    let args: Result<Vec<String>, OsString> =
-        env::args_os().skip(1).map(OsString::into_string).collect();
-    let result = match args {
-        Ok(args) => run(&args),
-        Err(_) => Err(CliError::Usage(
-            "command-line arguments must be valid UTF-8".to_string(),
-        )),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::Usage(msg)) => {
-            eprintln!("error: {msg}\n\n{USAGE}");
-            ExitCode::from(2)
-        }
-        Err(CliError::Verify(msg)) => {
-            eprintln!("verification failed: {msg}");
-            ExitCode::FAILURE
-        }
-    }
+    cli::main(USAGE, |command, args| match command {
+        "checkpoint" => cmd_checkpoint(args),
+        "inclusion" => cmd_inclusion(args),
+        "consistency" => cmd_consistency(args),
+        "audit-dir" => cmd_audit_dir(args),
+        "commitment" => cmd_commitment(args),
+        "result" => cmd_result(args),
+        other => Err(CliError::Usage(format!("unknown subcommand '{other}'"))),
+    })
 }
 
-fn run(args: &[String]) -> Result<(), CliError> {
-    let Some((command, rest)) = args.split_first() else {
-        return Err(CliError::Usage("missing subcommand".to_string()));
-    };
-    if command == "help" || args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    match command.as_str() {
-        "checkpoint" => cmd_checkpoint(rest),
-        "inclusion" => cmd_inclusion(rest),
-        "consistency" => cmd_consistency(rest),
-        "audit-dir" => cmd_audit_dir(rest),
-        "commitment" => cmd_commitment(rest),
-        "result" => cmd_result(rest),
-        other => Err(CliError::Usage(format!("unknown subcommand '{other}'"))),
-    }
+fn refused(error: VerifyError) -> CliError {
+    CliError::Failed(error.to_string())
 }
 
 fn parse_vkeys(raw_vkeys: &[&str]) -> Result<Vec<VerifierKey>, CliError> {
     let mut out = Vec::with_capacity(raw_vkeys.len());
     for (idx, raw) in raw_vkeys.iter().enumerate() {
         let vk = VerifiedTlogCore::parse_vkey(&Sha256Oracle, raw.as_bytes())
-            .map_err(|e| CliError::Verify(format!("invalid --vkey #{}: {e:?}", idx + 1)))?;
+            .map_err(|e| CliError::Failed(format!("invalid --vkey #{}: {e:?}", idx + 1)))?;
         out.push(vk);
     }
     Ok(out)
@@ -111,7 +67,7 @@ fn parse_vkeys(raw_vkeys: &[&str]) -> Result<Vec<VerifierKey>, CliError> {
 fn read_bytes(path: &str, label: &str, max_len: usize) -> Result<Vec<u8>, CliError> {
     File::open(path)
         .and_then(|file| read_at_most(file, max_len))
-        .map_err(|e| CliError::Verify(format!("failed to read {label} '{path}': {e}")))
+        .map_err(|e| CliError::Failed(format!("failed to read {label} '{path}': {e}")))
 }
 
 /// Reads a checkpoint and checks its signatures, its origin and, for an empty log, its root.
@@ -132,9 +88,9 @@ fn load_checkpoint(
         origin.as_bytes(),
         vkeys,
     )
-    .map_err(|e| CliError::Verify(format!("{label} verification failed: {e:?}")))?;
+    .map_err(|e| CliError::Failed(format!("{label} verification failed: {e:?}")))?;
     if verified.tree_size() == 0 && verified.root_hash() != Sha256Oracle::digest(&[]) {
-        return Err(CliError::Verify(format!(
+        return Err(CliError::Failed(format!(
             "{label} is for an empty log, but its root is not SHA-256(\"\")"
         )));
     }
@@ -151,7 +107,7 @@ fn resolve_tiles_dir(tiles_dir: &str) -> Result<String, CliError> {
         return public_dir
             .to_str()
             .map(str::to_owned)
-            .ok_or_else(|| CliError::Verify(format!("non-UTF-8 path under '{tiles_dir}'")));
+            .ok_or_else(|| CliError::Failed(format!("non-UTF-8 path under '{tiles_dir}'")));
     }
     Ok(tiles_dir.to_string())
 }
@@ -164,13 +120,13 @@ fn resolve_public_dir(log_dir: &str) -> Result<String, CliError> {
         return public_dir
             .to_str()
             .map(str::to_owned)
-            .ok_or_else(|| CliError::Verify(format!("non-UTF-8 path under '{log_dir}'")));
+            .ok_or_else(|| CliError::Failed(format!("non-UTF-8 path under '{log_dir}'")));
     }
     let direct_cp = base.join("checkpoint");
     if direct_cp.is_file() {
         return Ok(log_dir.to_string());
     }
-    Err(CliError::Verify(format!(
+    Err(CliError::Failed(format!(
         "no checkpoint found at '{}' or '{}'",
         public_cp.display(),
         direct_cp.display()
@@ -222,11 +178,11 @@ fn cmd_inclusion(args: &[String]) -> Result<(), CliError> {
 
     let entry_bytes = read_bytes(entry, "entry", MAX_ENTRY_BYTES)?;
     let leaf_hash = VerifiedTlogCore::leaf_hash(&Sha256Oracle, &entry_bytes)
-        .map_err(|e| CliError::Verify(format!("failed to hash entry: {e:?}")))?;
+        .map_err(|e| CliError::Failed(format!("failed to hash entry: {e:?}")))?;
 
     let tiles_dir = resolve_tiles_dir(tiles)?;
     let fs = RealFs::open_existing(&tiles_dir)
-        .map_err(|e| CliError::Verify(format!("failed to open tiles dir '{tiles_dir}': {e}")))?;
+        .map_err(|e| CliError::Failed(format!("failed to open tiles dir '{tiles_dir}': {e}")))?;
     let proof = build_inclusion_proof_from_tiles(
         &fs,
         &Sha256Oracle,
@@ -234,7 +190,7 @@ fn cmd_inclusion(args: &[String]) -> Result<(), CliError> {
         verified.tree_size(),
         index,
     )
-    .map_err(|e| CliError::Verify(format!("failed to build inclusion proof from tiles: {e}")))?;
+    .map_err(|e| CliError::Failed(format!("failed to build inclusion proof from tiles: {e}")))?;
 
     VerifiedTlogCore::verify_inclusion(
         &Sha256Oracle,
@@ -244,7 +200,7 @@ fn cmd_inclusion(args: &[String]) -> Result<(), CliError> {
         &proof,
         verified.root_hash(),
     )
-    .map_err(|e| CliError::Verify(format!("inclusion proof verification failed: {e:?}")))?;
+    .map_err(|e| CliError::Failed(format!("inclusion proof verification failed: {e:?}")))?;
 
     println!(
         "OK inclusion index={index} tree_size={} proof_len={}",
@@ -274,14 +230,14 @@ fn cmd_consistency(args: &[String]) -> Result<(), CliError> {
         &vkeys,
     );
     VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &old_cp, &[])
-        .map_err(|e| CliError::Verify(format!("witness rejected old checkpoint: {e:?}")))?;
+        .map_err(|e| CliError::Failed(format!("witness rejected old checkpoint: {e:?}")))?;
 
     let old_size = old_cp.tree_size();
     let new_size = new_cp.tree_size();
     let proof = if old_size > 0 && old_size < new_size {
         let tiles_dir = resolve_tiles_dir(tiles)?;
         let fs = RealFs::open_existing(&tiles_dir).map_err(|e| {
-            CliError::Verify(format!("failed to open tiles dir '{tiles_dir}': {e}"))
+            CliError::Failed(format!("failed to open tiles dir '{tiles_dir}': {e}"))
         })?;
         build_consistency_proof_from_tiles(
             &fs,
@@ -293,14 +249,14 @@ fn cmd_consistency(args: &[String]) -> Result<(), CliError> {
             new_cp.root_hash(),
         )
         .map_err(|e| {
-            CliError::Verify(format!("failed to build consistency proof from tiles: {e}"))
+            CliError::Failed(format!("failed to build consistency proof from tiles: {e}"))
         })?
     } else {
         Vec::new()
     };
 
     VerifiedTlogCore::witness_advance(&Sha256Oracle, &mut witness, &new_cp, &proof)
-        .map_err(|e| CliError::Verify(format!("witness rejected new checkpoint: {e:?}")))?;
+        .map_err(|e| CliError::Failed(format!("witness rejected new checkpoint: {e:?}")))?;
 
     println!(
         "OK consistency old_size={old_size} new_size={new_size} proof_len={}",
@@ -317,7 +273,7 @@ fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
     let vkeys = parse_vkeys(&vkeys)?;
     let public_dir = resolve_public_dir(log_dir)?;
     let fs = RealFs::open_existing(&public_dir)
-        .map_err(|e| CliError::Verify(format!("failed to open public dir '{public_dir}': {e}")))?;
+        .map_err(|e| CliError::Failed(format!("failed to open public dir '{public_dir}': {e}")))?;
     let summary = audit_log_dir(
         &fs,
         &Sha256Oracle,
@@ -326,7 +282,7 @@ fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
         origin.as_bytes(),
         &vkeys,
     )
-    .map_err(|e| CliError::Verify(format!("audit-dir failed: {e}")))?;
+    .map_err(|e| CliError::Failed(format!("audit-dir failed: {e}")))?;
 
     println!(
         "OK audit-dir tree_size={} entries_checked={} hash_tiles_checked={} entry_bundles_checked={}",
@@ -338,20 +294,23 @@ fn cmd_audit_dir(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn load_document(path: &str) -> Result<(Hash32, TlogProof), VerifyError> {
+fn load_document(path: &str) -> Result<(Hash32, TlogProof), CliError> {
     let path = Path::new(path);
-    Ok((hash_document(path)?, TlogProof::read_for(path)?))
+    Ok((
+        hash_document(path).map_err(refused)?,
+        TlogProof::read_for(path).map_err(refused)?,
+    ))
 }
 
 fn cmd_commitment(args: &[String]) -> Result<(), CliError> {
     let flags = Flags::parse(args, &["--policy", "--commitment"])?;
     let (policy, commitment) = (flags.one("--policy")?, flags.one("--commitment")?);
 
-    let policy = Policy::read(Path::new(policy))?;
+    let policy = Policy::read(Path::new(policy)).map_err(refused)?;
     let (hash, proof) = load_document(commitment)?;
     let logged = proof
         .verify(&policy, &commitment_entry(hash))
-        .map_err(|e| CliError::Verify(format!("commitment '{commitment}': {e}")))?;
+        .map_err(|e| CliError::Failed(format!("commitment '{commitment}': {e}")))?;
     println!(
         "OK commitment index={} tree_size={} witnessed_at={}",
         logged.index, logged.tree_size, logged.witnessed_at
@@ -364,19 +323,19 @@ fn cmd_result(args: &[String]) -> Result<(), CliError> {
     let policy = flags.one("--policy")?;
     let (commitment, result) = (flags.one("--commitment")?, flags.one("--result")?);
 
-    let policy = Policy::read(Path::new(policy))?;
+    let policy = Policy::read(Path::new(policy)).map_err(refused)?;
     let (commitment_hash, commitment_proof) = load_document(commitment)?;
     let (result_hash, result_proof) = load_document(result)?;
     // On its own first, so that an error names the right document.
     commitment_proof
         .verify(&policy, &commitment_entry(commitment_hash))
-        .map_err(|e| CliError::Verify(format!("commitment '{commitment}': {e}")))?;
+        .map_err(|e| CliError::Failed(format!("commitment '{commitment}': {e}")))?;
     let (before, after) = verify_result(
         &policy,
         (commitment_hash, &commitment_proof),
         (result_hash, &result_proof),
     )
-    .map_err(|e| CliError::Verify(format!("result '{result}': {e}")))?;
+    .map_err(|e| CliError::Failed(format!("result '{result}': {e}")))?;
     println!(
         "OK result index={} tree_size={} witnessed_at={} commitment_index={} commitment_witnessed_at={}",
         after.index, after.tree_size, after.witnessed_at, before.index, before.witnessed_at

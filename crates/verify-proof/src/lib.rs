@@ -23,7 +23,7 @@
 //! An entry holds only a hash. That hides a document nobody can guess, but not a short or
 //! predictable one: anyone can hash their guess and compare.
 
-pub mod flags;
+pub mod cli;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -295,39 +295,43 @@ impl Policy {
         &self.witnesses
     }
 
+    /// Checks that the log and every witness signed this checkpoint. Also returns when the last of the
+    /// witnesses did: even if only one of them is honest, the tree existed by then.
+    pub fn verify_checkpoint(&self, note: &[u8]) -> Result<(SignedTree, u64), VerifyError> {
+        let tree = self.check(note, self.log_keys.iter())?;
+        // The log's ML-DSA signature has a time as well, but the log can write any time it likes. So
+        // read each witness's time from a check that leaves that key out.
+        let untimed = |key: &&VerifierKey| key.sig_type == SignatureType::Ed25519;
+        let mut witnessed_at = 0;
+        for witness in &self.witnesses {
+            let keys = self.log_keys.iter().filter(untimed).chain([&witness.key]);
+            let time = self.check(note, keys)?.min_cosig_timestamp();
+            let time = time.ok_or(VerifyError::Checkpoint(NoteError::RequiredKeyMissing))?;
+            witnessed_at = witnessed_at.max(time);
+        }
+        Ok((tree, witnessed_at))
+    }
+
     /// Checks that all of `keys` signed this checkpoint of this log.
     fn check<'a>(
         &self,
-        checkpoint: &[u8],
+        note: &[u8],
         keys: impl Iterator<Item = &'a VerifierKey>,
-    ) -> Result<VerifiedCheckpoint<Sha256Oracle, RealSignatureOracle>, VerifyError> {
+    ) -> Result<SignedTree, VerifyError> {
         let keys: Vec<VerifierKey> = keys.cloned().collect();
         VerifiedTlogCore::verify_checkpoint_note(
             &Sha256Oracle,
             &RealSignatureOracle,
-            checkpoint,
+            note,
             self.origin(),
             &keys,
         )
         .map_err(VerifyError::Checkpoint)
     }
-
-    /// Checks that every witness signed this checkpoint, and returns when the last one did. Even if
-    /// only one of them is honest, the entry was logged by then.
-    fn witnessed_at(&self, checkpoint: &[u8]) -> Result<u64, VerifyError> {
-        // The log's ML-DSA signature has a time as well, but the log can write any time it likes. So
-        // read each witness's time from a check that leaves that key out.
-        let untimed = |key: &&VerifierKey| key.sig_type == SignatureType::Ed25519;
-        let mut latest = 0;
-        for witness in &self.witnesses {
-            let keys = self.log_keys.iter().filter(untimed).chain([&witness.key]);
-            let time = self.check(checkpoint, keys)?.min_cosig_timestamp();
-            latest =
-                latest.max(time.ok_or(VerifyError::Checkpoint(NoteError::RequiredKeyMissing))?);
-        }
-        Ok(latest)
-    }
 }
+
+/// The size and root of a tree, from a checkpoint with valid signatures.
+pub type SignedTree = VerifiedCheckpoint<Sha256Oracle, RealSignatureOracle>;
 
 /// What a valid proof shows about one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,28 +425,28 @@ impl TlogProof {
 
     /// Checks that `entry` is in a tree that the log and every witness signed.
     pub fn verify(&self, policy: &Policy, entry: &[u8]) -> Result<Logged, VerifyError> {
-        let checkpoint = policy.check(&self.checkpoint, policy.log_keys.iter())?;
-        let witnessed_at = policy.witnessed_at(&self.checkpoint)?;
+        let (tree, witnessed_at) = policy.verify_checkpoint(&self.checkpoint)?;
         let leaf_hash = leaf_hash(entry)?;
         VerifiedTlogCore::verify_inclusion(
             &Sha256Oracle,
             self.index,
-            checkpoint.tree_size(),
+            tree.tree_size(),
             leaf_hash,
             &self.inclusion,
-            checkpoint.root_hash(),
+            tree.root_hash(),
         )
         .map_err(VerifyError::NotInTree)?;
         Ok(Logged {
             leaf_hash,
             index: self.index,
-            tree_size: checkpoint.tree_size(),
+            tree_size: tree.tree_size(),
             witnessed_at,
         })
     }
 }
 
-fn leaf_hash(entry: &[u8]) -> Result<Hash32, VerifyError> {
+/// The hash that stands for an entry in the log, which is also how a result names its commitment.
+pub fn leaf_hash(entry: &[u8]) -> Result<Hash32, VerifyError> {
     VerifiedTlogCore::leaf_hash(&Sha256Oracle, entry).map_err(|e| match e {
         AppendError::EntryTooLarge | AppendError::TreeSizeOverflow => {
             VerifyError::Malformed("the entry is larger than a log can hold")
