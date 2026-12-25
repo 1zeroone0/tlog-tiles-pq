@@ -1244,6 +1244,27 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_damaged_tile_is_enough_to_go_on() {
+        // This append fills a level-0 tile, so the level-1 tile grows from one hash to two.
+        let fs = MemFs::new();
+        let signer = MockSigner::new();
+        let mut store = open_log(&fs, &signer).expect("open");
+        let entries: Vec<String> = (0..512).map(|i| format!("entry {i}")).collect();
+        store.append_batch(&entries[..300], 1).expect("append");
+
+        let level_1 = "/log/public/tile/1/000.p/1";
+        let good = fs.get_file(level_1).expect("level-1 tile");
+        fs.put_file(level_1, vec![0; 32]);
+        let err = store.append_batch(&entries[300..], 1).unwrap_err();
+        assert!(matches!(err, StoreError::Corruption(_)), "{err}");
+        drop(store);
+
+        fs.put_file(level_1, good);
+        let store = open_log(&fs, &signer).expect("open once repaired");
+        assert_eq!(store.tree_size(), 512);
+    }
+
+    #[test]
     fn audit_refuses_a_checkpoint_signed_for_other_entries() {
         let audit = |fs: &MemFs| {
             audit_log_dir(

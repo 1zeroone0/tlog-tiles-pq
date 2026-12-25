@@ -499,6 +499,15 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         filled_bundles: &[u64],
         timestamp_unix_s: u64,
     ) -> Result<Vec<u8>, StoreError> {
+        // New tiles start as copies of the ones on the right edge, so check those first. Published
+        // tiles never change, so one built from a damaged tile would outlive the repair.
+        resume_frontier(
+            &self.fs,
+            &self.hasher,
+            &self.public_dir,
+            self.tree_size(),
+            self.root_hash,
+        )?;
         let filled_tiles = self.write_hash_tiles(self.tree_size(), leaf_hashes)?;
 
         // The proven code computes the root from the leaf hashes alone. The tiles were written by
