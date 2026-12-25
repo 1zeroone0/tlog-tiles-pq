@@ -805,6 +805,18 @@ mod tests {
     }
 
     #[test]
+    fn open_notices_an_entry_and_its_tile_edited_together() {
+        // The edited entry and tile agree with each other, so only the signed root can tell.
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["result: FAIL", "notes"]]);
+        let (other, _) = closed_log(&MockSigner::new(), &[&["result: PASS", "notes"]]);
+        for path in ["tile/entries/000.p/2", "tile/0/000.p/2"] {
+            let path = format!("/log/public/{path}");
+            fs.put_file(&path, other.get_file(&path).expect("published file"));
+        }
+        assert_refused(&fs, "do not hash to the root");
+    }
+
+    #[test]
     fn open_notices_an_edited_committed_entry() {
         let (fs, _) = closed_log(&MockSigner::new(), &[&["plan", "result: FAIL"]]);
         fs.put_file(
@@ -1115,6 +1127,57 @@ mod tests {
         assert!(store.is_poisoned());
         assert_eq!(signer.call_count(), 1, "must not sign after bitrot");
         assert_eq!(store.tree_size(), 1);
+    }
+
+    #[test]
+    fn append_checks_the_tiles_it_does_not_rewrite_before_signing() {
+        // Entry 257 does not touch the level-1 tile, but its checkpoint would vouch for it.
+        let fs = MemFs::new();
+        let signer = MockSigner::new();
+        let mut store = open_log(&fs, &signer).expect("open");
+        let entries: Vec<String> = (0..257).map(|i| format!("entry {i}")).collect();
+        store.append_batch(&entries, 1).expect("append");
+
+        let level_1 = "/log/public/tile/1/000.p/1";
+        let mut tile = fs.get_file(level_1).expect("level-1 tile");
+        tile[0] ^= 1;
+        fs.put_file(level_1, tile);
+
+        let err = store.append_batch(&["one more"], 1).unwrap_err();
+        assert!(matches!(err, StoreError::Corruption(_)), "{err}");
+        assert!(store.is_poisoned());
+        assert_eq!(signer.call_count(), 1, "must not sign over a damaged tile");
+    }
+
+    #[test]
+    fn audit_refuses_a_checkpoint_signed_for_other_entries() {
+        let audit = |fs: &MemFs| {
+            audit_log_dir(
+                fs,
+                &ToyHasher,
+                &MockVerifier,
+                "/log/public",
+                b"test.example/log",
+                MockSigner::new().required_vkeys(),
+            )
+            .map(|summary| summary.tree_size)
+        };
+        let (fs, _) = closed_log(&MockSigner::new(), &[&["result: FAIL", "notes"]]);
+        let (other, _) = closed_log(&MockSigner::new(), &[&["result: PASS", "notes"]]);
+        assert_eq!(audit(&fs), Ok(2));
+        fs.put_file(CHECKPOINT, other.get_file(CHECKPOINT).expect("checkpoint"));
+        assert!(matches!(audit(&fs), Err(StoreError::Corruption(_))));
+
+        // The same for a log with no entries, whose root is fixed by the RFC.
+        let empty_root = ToyHasher.sha256(&[]);
+        for (root, ok) in [(empty_root, true), (Hash32([7; 32]), false)] {
+            let fs = MemFs::new();
+            let note = MockSigner::new()
+                .sign_checkpoint(b"test.example/log", 0, root, 1)
+                .expect("sign");
+            fs.put_file(CHECKPOINT, note);
+            assert_eq!(audit(&fs).is_ok(), ok);
+        }
     }
 
     #[test]

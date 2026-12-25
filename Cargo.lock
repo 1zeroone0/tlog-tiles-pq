@@ -543,7 +543,6 @@ version = "0.1.1"
 dependencies = [
  "cap-std",
  "tlog-core",
- "vstd",
 ]
 
 [[package]]

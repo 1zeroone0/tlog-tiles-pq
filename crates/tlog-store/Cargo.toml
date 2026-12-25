@@ -10,4 +10,3 @@ workspace = true
 [dependencies]
 cap-std.workspace = true
 tlog-core.workspace = true
-vstd.workspace = true

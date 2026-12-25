@@ -12,13 +12,13 @@ use tlog_core::contract::{
     AppendError, BundleError, HashOracle, MerkleContract, NoteError, PolicyAndWitnessContract,
     ProofError, SignatureOracle, TileAndBundleContract, TilePathError,
 };
+use tlog_core::frontier::VerifiedFrontier;
 use tlog_core::policy_witness::validate_origin_or_cosigner_name;
 use tlog_core::spec::{
-    Frontier, Hash32, TilePath, VerifierKey, HASH_LEN, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
-    MAX_TILE_LEVEL_U64, TILE_WIDTH,
+    Hash32, TilePath, VerifierKey, HASH_LEN, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES, MAX_TILE_LEVEL_U64,
+    TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
-use vstd::prelude::Ghost;
 
 use crate::fs::{join_path, parent_dir, trim_trailing_slashes, FsError, StoreFs};
 use crate::proofs::verify_entry_bundle_against_l0_tile;
@@ -187,7 +187,7 @@ pub struct LogStore<F: StoreFs, H: HashOracle, V: SignatureOracle, S: Checkpoint
     origin: Vec<u8>,
     owner_pid: u32,
     poisoned: bool,
-    frontier: Frontier,
+    frontier: VerifiedFrontier,
     root_hash: Hash32,
     checkpoint_bytes: Option<Vec<u8>>,
     last_timestamp: u64,
@@ -277,14 +277,8 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
                 (0, hasher.sha256(&[]), 0, None)
             };
 
-        // 5. Reconstruct compact O(log n) right-edge frontier at base_size & verify against base_root.
-        let base_frontier = reconstruct_frontier_from_tiles(&fs, &hasher, &public_dir, base_size)?;
-        let reconstructed_root = frontier_fold(&hasher, &base_frontier);
-        if reconstructed_root != base_root {
-            return Err(StoreError::Corruption(format!(
-                "reconstructed right-edge frontier root does not match checkpoint root at tree_size={base_size}"
-            )));
-        }
+        // 5. The tiles on the right edge must hash to the checkpoint's root.
+        let frontier = resume_frontier(&fs, &hasher, &public_dir, base_size, base_root)?;
 
         // 6. The bundle holding the last committed entry must match its level-0 tile.
         if base_size > 0 {
@@ -321,7 +315,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             origin,
             owner_pid,
             poisoned: false,
-            frontier: base_frontier,
+            frontier,
             root_hash: base_root,
             checkpoint_bytes,
             last_timestamp,
@@ -361,26 +355,27 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         }
         self.check_timestamp(timestamp_unix_s)?;
 
-        let old_size = self.frontier.tree_size;
-        let new_size = old_size
+        let start_index = self.tree_size();
+        start_index
             .checked_add(entries.len() as u64)
             .ok_or(StoreError::Append(AppendError::TreeSizeOverflow))?;
 
-        // Validate every entry length <= MAX_ENTRY_BYTES and precompute leaf hashes before I/O.
-        let mut new_leaf_hashes = Vec::with_capacity(entries.len());
+        // Hash every entry before any I/O, so that one oversized entry refuses the batch cleanly.
+        let mut leaf_hashes = Vec::with_capacity(entries.len());
         for entry in entries {
-            let lh = VerifiedTlogCore::leaf_hash(&self.hasher, entry.as_ref())?;
-            new_leaf_hashes.push(lh);
+            leaf_hashes.push(VerifiedTlogCore::leaf_hash(&self.hasher, entry.as_ref())?);
         }
 
-        match self.append_batch_durable(
-            entries,
-            &new_leaf_hashes,
-            old_size,
-            new_size,
-            timestamp_unix_s,
-        ) {
-            Ok(receipt) => Ok(receipt),
+        let committed = self
+            .write_entry_bundles(entries, start_index)
+            .and_then(|completed| self.commit(&leaf_hashes, &completed, timestamp_unix_s));
+        match committed {
+            Ok(checkpoint_bytes) => Ok(BatchReceipt {
+                start_index,
+                end_size: self.tree_size(),
+                root_hash: self.root_hash,
+                checkpoint_bytes,
+            }),
             Err(err) => {
                 self.poisoned = true;
                 Err(err)
@@ -405,17 +400,12 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
 
     /// Current durably committed tree size.
     pub fn tree_size(&self) -> u64 {
-        self.frontier.tree_size
+        self.frontier.tree_size()
     }
 
     /// Current durably committed Merkle root hash.
     pub fn root_hash(&self) -> Hash32 {
         self.root_hash
-    }
-
-    /// Current compact O(log n) right-edge Merkle frontier (`<= 64` hashes).
-    pub fn frontier(&self) -> &Frontier {
-        &self.frontier
     }
 
     /// C2SP log origin bytes.
@@ -476,44 +466,44 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
         self.fs
     }
 
-    /// Steps 1–6 of the roll-forward commit protocol.
-    /// Any error returned before Step 6 leaves in-memory state untouched and triggers poisoning.
-    fn append_batch_durable<E: AsRef<[u8]>>(
+    /// Hash, sign and publish entries whose bundles are already durable. Appends and recovery both
+    /// end here, so this is the only place that asks for a signature.
+    ///
+    /// The order is what makes a crash safe: tiles, then checkpoint, then clean-up. A reader who can
+    /// see the new checkpoint can see everything it covers.
+    fn commit(
         &mut self,
-        entries: &[E],
-        new_leaf_hashes: &[Hash32],
-        old_size: u64,
-        new_size: u64,
+        leaf_hashes: &[Hash32],
+        completed_bundles: &[u64],
         timestamp_unix_s: u64,
-    ) -> Result<BatchReceipt, StoreError> {
-        // Step 1 (Entry bundles FIRST — the de facto WAL).
-        let completed_bundles = self.write_entry_bundles(entries, old_size)?;
+    ) -> Result<Vec<u8>, StoreError> {
+        let completed_tiles = self.write_hash_tiles(self.tree_size(), leaf_hashes)?;
 
-        // Step 2 (Hash tiles SECOND — levels 0..=7).
-        let completed_tiles = self.write_hash_tiles(old_size, new_leaf_hashes)?;
+        // The proven code computes the root from the leaf hashes alone. The tiles were written by
+        // code that is only tested, so read them back: they must hash to the same root.
+        let mut frontier = self.frontier.clone();
+        let mut root_hash = self.root_hash;
+        for &leaf_hash in leaf_hashes {
+            root_hash = frontier.append(&self.hasher, leaf_hash)?;
+        }
+        let tree_size = frontier.tree_size();
+        resume_frontier(
+            &self.fs,
+            &self.hasher,
+            &self.public_dir,
+            tree_size,
+            root_hash,
+        )?;
 
-        // Step 3 (Hard Gate): ALL file + directory syncs in Steps 1–2 have succeeded.
-        let (candidate_frontier, candidate_root) =
-            advance_frontier(&self.hasher, &self.frontier, new_leaf_hashes)?;
-
-        // Step 4 (Sign + Self-Verify + Stage) & Step 5 (Atomic Publish + sync_dir).
-        let cp_bytes =
-            self.sign_and_publish_checkpoint(new_size, candidate_root, timestamp_unix_s)?;
-
-        // Step 6 (Post-Commit Only): advance in-memory state, then best-effort GC superseded partials.
-        self.frontier = candidate_frontier;
-        self.root_hash = candidate_root;
-        self.checkpoint_bytes = Some(cp_bytes.clone());
+        let checkpoint_bytes =
+            self.sign_and_publish_checkpoint(tree_size, root_hash, timestamp_unix_s)?;
+        self.frontier = frontier;
+        self.root_hash = root_hash;
+        self.checkpoint_bytes = Some(checkpoint_bytes.clone());
         self.last_timestamp = timestamp_unix_s;
 
-        self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
-
-        Ok(BatchReceipt {
-            start_index: old_size,
-            end_size: new_size,
-            root_hash: candidate_root,
-            checkpoint_bytes: cp_bytes,
-        })
+        self.cleanup_superseded_partials(completed_bundles, &completed_tiles);
+        Ok(checkpoint_bytes)
     }
 
     /// Finish an interrupted append: check, hash and sign the durable entries past the checkpoint.
@@ -568,37 +558,7 @@ impl<F: StoreFs, H: HashOracle, V: SignatureOracle, S: CheckpointSigner> LogStor
             next = start + width as u64;
         }
 
-        // Step 2: regenerate and sync all affected right-edge hash tiles (levels 0..=7).
-        let completed_tiles = self.write_hash_tiles(base_size, &new_leaf_hashes)?;
-
-        // Advance frontier deterministically.
-        let (candidate_frontier, candidate_root) =
-            advance_frontier(&self.hasher, &self.frontier, &new_leaf_hashes)?;
-
-        // Defense-in-depth: confirm on-disk right-edge tiles reconstruct candidate_root.
-        let check_frontier = reconstruct_frontier_from_tiles(
-            &self.fs,
-            &self.hasher,
-            &self.public_dir,
-            entries_size,
-        )?;
-        if frontier_fold(&self.hasher, &check_frontier) != candidate_root {
-            return Err(StoreError::Corruption(
-                "regenerated right-edge tiles disagree with recovered root hash".to_string(),
-            ));
-        }
-
-        // Steps 4–5: sign, self-verify, stage, rename, and sync public/.
-        let cp_bytes =
-            self.sign_and_publish_checkpoint(entries_size, candidate_root, timestamp_unix_s)?;
-
-        // Step 6: update in-memory state and best-effort GC superseded partials.
-        self.frontier = candidate_frontier;
-        self.root_hash = candidate_root;
-        self.checkpoint_bytes = Some(cp_bytes);
-        self.last_timestamp = timestamp_unix_s;
-        self.cleanup_superseded_partials(&completed_bundles, &completed_tiles);
-
+        self.commit(&new_leaf_hashes, &completed_bundles, timestamp_unix_s)?;
         Ok(())
     }
 
@@ -1049,34 +1009,6 @@ pub(crate) fn balanced_root<H: HashOracle>(
     Ok(level[0])
 }
 
-/// Right-to-left fold of canonical frontier peaks (`spec_frontier_root`).
-pub(crate) fn frontier_fold<H: HashOracle>(hasher: &H, frontier: &Frontier) -> Hash32 {
-    if frontier.hashes.is_empty() {
-        return hasher.sha256(&[]);
-    }
-    let mut i = frontier.hashes.len() - 1;
-    let mut root = frontier.hashes[i];
-    while i > 0 {
-        i -= 1;
-        root = hash_node(hasher, &frontier.hashes[i], &root);
-    }
-    root
-}
-
-/// Advance a cloned frontier by `leaf_hashes` via Verus-verified `VerifiedTlogCore::frontier_append`.
-fn advance_frontier<H: HashOracle>(
-    hasher: &H,
-    base: &Frontier,
-    leaf_hashes: &[Hash32],
-) -> Result<(Frontier, Hash32), StoreError> {
-    let mut candidate = base.clone();
-    let mut root = frontier_fold(hasher, &candidate);
-    for &lh in leaf_hashes {
-        root = VerifiedTlogCore::frontier_append(hasher, &mut candidate, lh, Ghost::assume_new())?;
-    }
-    Ok((candidate, root))
-}
-
 /// Encode a C2SP [`TilePath`] to its canonical UTF-8 relative path string.
 pub(crate) fn encode_tile_path_str(path: TilePath) -> Result<String, StoreError> {
     let bytes = VerifiedTlogCore::encode_tile_path(path)?;
@@ -1136,41 +1068,40 @@ pub(crate) fn read_hash_tile<F: StoreFs>(
     parse_hash_tile_bytes(&raw, expected_count, &full_path)
 }
 
-/// Reconstruct the compact O(log n) right-edge [`Frontier`] (`<= 64` peaks) using at most 8 tile reads.
-pub(crate) fn reconstruct_frontier_from_tiles<F: StoreFs, H: HashOracle>(
+/// Reads the frontier of a `tree_size`-entry tree from at most 8 tiles and checks it against `root`.
+fn resume_frontier<F: StoreFs, H: HashOracle>(
     fs: &F,
     hasher: &H,
     public_dir: &str,
     tree_size: u64,
-) -> Result<Frontier, StoreError> {
+    root: Hash32,
+) -> Result<VerifiedFrontier, StoreError> {
     let mut peaks = Vec::new();
-    if tree_size == 0 {
-        return Ok(Frontier {
-            tree_size: 0,
-            hashes: peaks,
-        });
-    }
-
     for level in (0..=MAX_TILE_LEVEL_U64).rev() {
-        let w = VerifiedTlogCore::tile_partial_width(tree_size, level);
-        if w == 0 {
-            continue;
-        }
-        let tile_idx = VerifiedTlogCore::tile_full_count(tree_size, level);
-        let hashes = read_hash_tile(fs, public_dir, level, tile_idx, Some(w))?;
-        let mut offset = 0usize;
-        for bit in (0..8u32).rev() {
-            let chunk = 1usize << bit;
-            if usize::from(w) & chunk != 0 {
-                let peak = balanced_root(hasher, &hashes[offset..offset + chunk])?;
-                peaks.push(peak);
-                offset += chunk;
-            }
+        let width = VerifiedTlogCore::tile_partial_width(tree_size, level);
+        if width > 0 {
+            let index = VerifiedTlogCore::tile_full_count(tree_size, level);
+            let tile = read_hash_tile(fs, public_dir, level, index, Some(width))?;
+            push_peaks(hasher, &tile, &mut peaks)?;
         }
     }
-
-    Ok(Frontier {
-        tree_size,
-        hashes: peaks,
+    VerifiedFrontier::resume(hasher, tree_size, peaks, root).ok_or_else(|| {
+        StoreError::Corruption(format!(
+            "the right-edge tiles do not hash to the root of the {tree_size}-entry tree"
+        ))
     })
+}
+
+/// Adds the peaks inside one partial tile, largest first. Each is the root of a full subtree.
+pub(crate) fn push_peaks<H: HashOracle>(
+    hasher: &H,
+    mut tile: &[Hash32],
+    peaks: &mut Vec<Hash32>,
+) -> Result<(), StoreError> {
+    while !tile.is_empty() {
+        let (subtree, rest) = tile.split_at(1 << tile.len().ilog2());
+        peaks.push(balanced_root(hasher, subtree)?);
+        tile = rest;
+    }
+    Ok(())
 }

@@ -10,16 +10,16 @@ use tlog_core::contract::{
     HashOracle, MerkleContract, PolicyAndWitnessContract, ProofError, SignatureOracle,
     TileAndBundleContract,
 };
+use tlog_core::frontier::VerifiedFrontier;
 use tlog_core::spec::{
-    Frontier, Hash32, TilePath, VerifiedCheckpoint, VerifierKey, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
+    Hash32, TilePath, VerifiedCheckpoint, VerifierKey, MAX_BUNDLE_BYTES, MAX_NOTE_BYTES,
     MAX_TILE_LEVEL_U64, TILE_WIDTH,
 };
 use tlog_core::VerifiedTlogCore;
 
 use crate::fs::{join_path, StoreFs};
 use crate::store::{
-    balanced_root, encode_tile_path_str, frontier_fold, hash_node, lp2_u64, read_hash_tile,
-    StoreError,
+    balanced_root, encode_tile_path_str, hash_node, lp2_u64, push_peaks, read_hash_tile, StoreError,
 };
 
 /// Result returned by [`audit_log_dir`] after end-to-end cryptographic verification.
@@ -121,22 +121,6 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
     let tree_size = verified.tree_size();
     let expected_root = verified.root_hash();
 
-    if tree_size == 0 {
-        let empty_root = hasher.sha256(&[]);
-        if expected_root != empty_root {
-            return Err(StoreError::Corruption(
-                "checkpoint at tree_size=0 does not match SHA-256(\"\")".to_string(),
-            ));
-        }
-        return Ok(AuditSummary {
-            tree_size: 0,
-            root_hash: expected_root,
-            verified_checkpoint: verified,
-            entry_bundles_checked: 0,
-            hash_tiles_checked: 0,
-        });
-    }
-
     let mut entry_bundles_checked: u64 = 0;
     let mut hash_tiles_checked: u64 = 0;
     let mut right_edge_partials: [Option<Vec<Hash32>>; (MAX_TILE_LEVEL_U64 as usize) + 1] =
@@ -218,27 +202,12 @@ pub fn audit_log_dir<F: StoreFs, H: HashOracle, V: SignatureOracle>(
         prev_full_roots = next_full_roots;
     }
 
-    // Fold verified right-edge partial tiles from highest level down to 0 and check checkpoint root.
+    // The partial tiles on the right edge hold the frontier, which must hash to the signed root.
     let mut peaks = Vec::new();
-    for level in (0..=MAX_TILE_LEVEL_U64).rev() {
-        if let Some(hashes) = &right_edge_partials[usize::from(level)] {
-            let w = hashes.len();
-            let mut offset = 0usize;
-            for bit in (0..8u32).rev() {
-                let chunk = 1usize << bit;
-                if w & chunk != 0 {
-                    peaks.push(balanced_root(hasher, &hashes[offset..offset + chunk])?);
-                    offset += chunk;
-                }
-            }
-        }
+    for tile in right_edge_partials.iter().rev().flatten() {
+        push_peaks(hasher, tile, &mut peaks)?;
     }
-    let frontier = Frontier {
-        tree_size,
-        hashes: peaks,
-    };
-    let computed_root = frontier_fold(hasher, &frontier);
-    if computed_root != expected_root {
+    if VerifiedFrontier::resume(hasher, tree_size, peaks, expected_root).is_none() {
         return Err(StoreError::Corruption(format!(
             "audited tile root does not match checkpoint root at tree_size={tree_size}"
         )));
