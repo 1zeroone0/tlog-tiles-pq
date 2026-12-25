@@ -22,6 +22,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(verus_verify_core)',
 ] }
 
+# Hashing and ML-DSA dominate the tests. Light optimization takes the crash suite from 48 s to 4 s.
+# Overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 1
+
 [workspace.dependencies]
 vstd = "=0.0.0-2026-10-18-0147"
 sha2 = "0.10"
